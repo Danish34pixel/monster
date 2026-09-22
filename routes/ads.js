@@ -1,373 +1,243 @@
 const express = require("express");
-const router = express.Router();
 const fs = require("fs");
-const path = require("path");
+const mongoose = require("mongoose");
 const Ad = require("../models/Ad");
 const Stockist = require("../models/Stockist");
 const { uploadToCloudinary } = require("../config/cloudinary");
-let fileTypeModulePromise;
-
-async function detectFileType(filePath) {
-  if (!fileTypeModulePromise) {
-    fileTypeModulePromise = import("file-type");
-  }
-  const mod = await fileTypeModulePromise;
-  return mod.fileTypeFromFile(filePath);
-}
-
-const ALLOWED_AD_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "video/mp4",
-  "video/quicktime",
-]);
-
-const ALLOWED_AD_EXTENSIONS = new Set([
-  ".jpg",
-  ".jpeg",
-  ".png",
-  ".webp",
-  ".mp4",
-  ".mov",
-]);
-const {
-  authenticate,
-  optionalAuthenticate,
-  isAdmin,
-} = require("../middleware/auth");
+const { authenticate, isAdmin } = require("../middleware/auth");
 const { adUpload, handleUploadError } = require("../middleware/upload");
 
-const getPublicBaseUrl = (req) => {
-  const configured = String(process.env.BACKEND_URL || "")
-    .trim()
-    .replace(/\/+$/, "");
-  const isLocalHost = (value) =>
-    /^https?:\/\/(?:localhost|127\.0\.0\.1|::1)(?::\d+)?(?:\/|$)/i.test(
-      value,
-    ) || /^(?:localhost|127\.0\.0\.1|::1)(?::\d+)?(?:\/|$)/i.test(value);
+const router = express.Router();
+const ELIGIBLE_ROLES = new Set([
+  "retailer",
+  "medical_owner",
+  "user",
+  "stockist",
+  "purchaser",
+  "staff",
+]);
 
-  if (configured && !isLocalHost(configured)) {
-    if (/^https?:\/\//i.test(configured)) return configured;
-    return `https://${configured}`;
+const removeTempFile = async (file) => {
+  if (!file?.path) return;
+  try {
+    await fs.promises.unlink(file.path);
+  } catch (error) {
+    if (error.code !== "ENOENT")
+      console.error("Ads temp cleanup failed:", error);
   }
-
-  const host = req.get("host");
-  if (!host) return "";
-  return `${req.protocol}://${host}`;
 };
 
-const normalizeStoredMediaPath = (mediaUrl) => {
-  if (!mediaUrl) return mediaUrl;
-
-  const raw = String(mediaUrl).trim();
-  const pathname = (() => {
-    try {
-      return new URL(raw, "http://local.invalid").pathname;
-    } catch {
-      return raw;
-    }
-  })();
-
-  const clean = pathname.split("?")[0].split("#")[0];
-  if (clean.startsWith("/uploads/")) return clean;
-  if (clean.startsWith("uploads/")) return `/${clean}`;
-
-  const filename = path.posix.basename(clean);
-  return filename ? `/uploads/${filename}` : clean;
+const validateText = (body) => {
+  const title = String(body?.title || "").trim();
+  const description = String(body?.description || "").trim();
+  if (!title) return "Title is required.";
+  if (!description) return "Description is required.";
+  return null;
 };
 
-const toAbsoluteMediaUrl = (req, mediaUrl) => {
-  if (!mediaUrl) return mediaUrl;
-  const isLocalHost = (value) =>
-    /^https?:\/\/(?:localhost|127\.0\.0\.1|::1)(?::\d+)?(?:\/|$)/i.test(value);
-
-  if (/^https?:\/\//i.test(mediaUrl)) {
-    if (!isLocalHost(mediaUrl)) {
-      return mediaUrl;
-    }
-
-    const base = getPublicBaseUrl(req);
-    if (!base) return mediaUrl;
-
+const parseStockistIds = (value) => {
+  if (Array.isArray(value)) return value;
+  if (typeof value === "string") {
     try {
-      const parsed = new URL(mediaUrl);
-      return `${base}${parsed.pathname}${parsed.search}${parsed.hash}`;
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : null;
     } catch {
-      return mediaUrl;
+      return null;
     }
   }
-
-  const base = getPublicBaseUrl(req);
-  if (!base) return mediaUrl;
-  return `${base}${normalizeStoredMediaPath(mediaUrl)}`;
+  return null;
 };
 
-const mapAdMediaUrls = (req, ad) => ({
-  ...ad,
-  mediaUrl: toAbsoluteMediaUrl(req, ad?.mediaUrl),
+const validateStockists = async (value, { required = true } = {}) => {
+  const ids = parseStockistIds(value);
+  if (!ids || (required && ids.length === 0)) {
+    throw new Error("At least one stockist is required.");
+  }
+  const uniqueIds = [...new Set(ids.map((id) => String(id).trim()))];
+  if (uniqueIds.some((id) => !mongoose.Types.ObjectId.isValid(id))) {
+    throw new Error("One or more stockist IDs are invalid.");
+  }
+  const stockists = await Stockist.find({ _id: { $in: uniqueIds } })
+    .select("_id")
+    .lean();
+  if (stockists.length !== uniqueIds.length) {
+    throw new Error("One or more stockists were not found.");
+  }
+  return uniqueIds;
+};
+
+const publicAd = (ad) => ({
+  _id: ad._id,
+  image: ad.image,
+  title: ad.title,
+  description: ad.description,
+  status: ad.status,
+  createdAt: ad.createdAt,
+  updatedAt: ad.updatedAt,
+  releasedAt: ad.releasedAt,
+  stockists: (ad.stockists || []).map((stockist) => ({
+    _id: stockist?._id || stockist,
+    name: stockist?.name || stockist?.contactPerson || "Stockist",
+  })),
 });
 
-const deleteLocalTempFile = async (filePath) => {
-  if (!filePath) return;
+router.get("/active", authenticate, async (req, res) => {
+  if (!ELIGIBLE_ROLES.has(String(req.user?.role || "").toLowerCase())) {
+    return res.status(403).json({
+      success: false,
+      message: "Ads are not available for this role.",
+    });
+  }
   try {
-    await fs.promises.unlink(filePath);
-    console.log(`[Ads] Deleted temp file: ${filePath}`);
-  } catch (error) {
-    if (error && error.code === "ENOENT") {
-      console.log(`[Ads] Temp file already removed: ${filePath}`);
-      return;
+    const activeFilter = { status: "released" };
+    if (String(req.user.role).toLowerCase() === "stockist") {
+      activeFilter.$or = [
+        { stockists: req.user._id },
+        { stockists: { $exists: false } },
+        { stockists: { $size: 0 } },
+      ];
     }
-    console.error(`[Ads] Failed to delete temp file: ${filePath}`, error);
-    throw error;
-  }
-};
-
-const validateAdUploadFile = async (file) => {
-  if (!file) {
-    throw new Error("Missing image");
-  }
-
-  const ext = path.extname(file.originalname || "").toLowerCase();
-  if (!ALLOWED_AD_EXTENSIONS.has(ext)) {
-    throw new Error("Invalid image");
-  }
-
-  const detected = await detectFileType(file.path);
-  const detectedMime = detected && detected.mime;
-  if (!detectedMime || !ALLOWED_AD_MIME_TYPES.has(detectedMime)) {
-    throw new Error("Invalid image");
-  }
-};
-
-// GET /api/ads/active — public feed for the app; auth is optional so deployed
-// pages can still show ads even before a user logs in.
-router.get("/active", optionalAuthenticate, async (req, res) => {
-  try {
-    const now = new Date();
-    const ads = await Ad.find({
-      isActive: true,
-      $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
-    })
-      .sort({ createdAt: -1 })
+    const ads = await Ad.find(activeFilter)
+      .populate("stockists", "name contactPerson")
+      .sort({ releasedAt: -1, createdAt: -1 })
       .limit(20)
       .lean();
-    return res.json({
-      success: true,
-      data: ads.map((ad) => mapAdMediaUrls(req, ad)),
-    });
-  } catch (err) {
-    console.error("Ads active error:", err);
+    return res.json({ success: true, data: ads.map(publicAd) });
+  } catch (error) {
+    console.error("Active ads error:", error);
     return res
       .status(500)
-      .json({ success: false, message: "Failed to fetch ads." });
+      .json({ success: false, message: "Failed to fetch active ads." });
   }
 });
 
-// GET /api/ads — admin: all ads (including inactive)
 router.get("/", authenticate, isAdmin, async (req, res) => {
   try {
-    const ads = await Ad.find().sort({ createdAt: -1 }).lean();
-    return res.json({
-      success: true,
-      data: ads.map((ad) => mapAdMediaUrls(req, ad)),
-    });
-  } catch (err) {
-    console.error("Ads list error:", err);
+    const ads = await Ad.find()
+      .populate("stockists", "name contactPerson")
+      .sort({ createdAt: -1 })
+      .lean();
+    return res.json({ success: true, data: ads });
+  } catch (error) {
     return res
       .status(500)
       .json({ success: false, message: "Failed to fetch ads." });
   }
 });
 
-// POST /api/ads — admin: upload and create new ad
+router.get("/:id", authenticate, isAdmin, async (req, res) => {
+  const ad = await Ad.findById(req.params.id)
+    .populate("stockists", "name contactPerson")
+    .lean();
+  if (!ad)
+    return res.status(404).json({ success: false, message: "Ad not found." });
+  return res.json({ success: true, data: ad });
+});
+
 router.post(
   "/",
   authenticate,
   isAdmin,
   (req, res, next) =>
-    adUpload.single("media")(req, res, (err) => {
-      if (err) return handleUploadError(err, req, res, next);
+    adUpload.single("image")(req, res, (error) => {
+      if (error) return handleUploadError(error, req, res, next);
       next();
     }),
   async (req, res) => {
     try {
-      if (!req.file) {
-        console.error("[Ads] Missing image upload");
+      const textError = validateText(req.body);
+      if (textError)
+        return res.status(400).json({ success: false, message: textError });
+      if (!req.file)
         return res
           .status(400)
-          .json({ success: false, message: "Media file is required." });
-      }
-
-      console.log("[Ads] req.file:", req.file);
-      console.log("[Ads] Local temp path:", req.file.path);
-
-      const { title, stockistId, expiresAt } = req.body || {};
-      if (!title || !String(title).trim()) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Title is required." });
-      }
-      if (!stockistId) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Stockist is required." });
-      }
-
-      const stockist = await Stockist.findById(stockistId)
-        .select("name contactPerson")
-        .lean();
-      if (!stockist) {
-        return res
-          .status(404)
-          .json({ success: false, message: "Stockist not found." });
-      }
-
-      await validateAdUploadFile(req.file);
-
-      const ext = path.extname(req.file.originalname || "").toLowerCase();
-      const mime = (req.file.mimetype || "").toLowerCase();
-      const mediaType =
-        mime.startsWith("video/") || [".mp4", ".mov"].includes(ext)
-          ? "video"
-          : "image";
-
+          .json({ success: false, message: "Image is required." });
+      const stockistIds = await validateStockists(req.body.stockists);
       const cloudinaryResponse = await uploadToCloudinary(req.file, "ads");
-      console.log("[Ads] Cloudinary upload result:", cloudinaryResponse);
-      const mediaUrl = cloudinaryResponse?.secure_url;
-      console.log("[Ads] resolved mediaUrl:", mediaUrl);
-
-      if (!mediaUrl) {
-        throw new Error("Cloudinary upload did not return a secure URL");
-      }
-
-      await deleteLocalTempFile(req.file.path);
-
-      const adPayload = {
-        title: String(title).trim(),
-        stockistId,
-        stockistName: stockist.name || stockist.contactPerson || "",
-        mediaType,
-        mediaUrl,
-        isActive: true,
-        expiresAt: expiresAt ? new Date(expiresAt) : null,
+      const status = ["draft", "released", "paused"].includes(req.body.status)
+        ? req.body.status
+        : "draft";
+      const ad = await Ad.create({
+        image: cloudinaryResponse.secure_url,
+        title: String(req.body.title).trim(),
+        description: String(req.body.description).trim(),
+        stockists: stockistIds,
+        status,
         createdBy: req.user._id,
-      };
-      console.log("[Ads] MongoDB object before save:", adPayload);
-
-      const ad = await Ad.create(adPayload);
-      return res
-        .status(201)
-        .json({ success: true, data: mapAdMediaUrls(req, ad.toObject()) });
-    } catch (err) {
-      if (req.file?.path) {
-        try {
-          await deleteLocalTempFile(req.file.path);
-        } catch (cleanupError) {
-          console.error(
-            "[Ads] Failed deletion of temporary file after error:",
-            cleanupError,
-          );
-        }
-      }
-      console.error("[Ads] create error:", err);
+        releasedAt: status === "released" ? new Date() : null,
+      });
+      return res.status(201).json({ success: true, data: ad });
+    } catch (error) {
+      console.error("Create ad error:", error);
       if (
-        err &&
-        err.message &&
-        err.message.includes("Cloudinary upload failed")
+        error.message.includes("stockist") ||
+        error.message.includes("Stockist")
       ) {
-        return res.status(500).json({
-          success: false,
-          message: "Image upload to Cloudinary failed.",
-        });
-      }
-      if (err && err.message && err.message.includes("Missing image")) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Media file is required." });
-      }
-      if (err && err.message && err.message.includes("Invalid image")) {
-        return res
-          .status(400)
-          .json({ success: false, message: "Invalid image file." });
-      }
-      if (err && err.message && err.message.includes("secure URL")) {
-        return res.status(500).json({
-          success: false,
-          message: "Cloudinary did not return a valid secure URL.",
-        });
+        return res.status(400).json({ success: false, message: error.message });
       }
       return res
         .status(500)
         .json({ success: false, message: "Failed to create ad." });
+    } finally {
+      await removeTempFile(req.file);
     }
   },
 );
 
-// POST /api/ads/:id/click — record a click if the request is authenticated,
-// but allow anonymous clients to avoid dropping analytics on public pages.
-router.post("/:id/click", optionalAuthenticate, async (req, res) => {
+router.put("/:id", authenticate, isAdmin, async (req, res) => {
+  const textError = validateText(req.body);
+  if (textError)
+    return res.status(400).json({ success: false, message: textError });
+  let stockistIds;
   try {
-    await Ad.findByIdAndUpdate(req.params.id, { $inc: { clickCount: 1 } });
-    return res.json({ success: true });
-  } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to record click." });
+    stockistIds = await validateStockists(req.body.stockists);
+  } catch (error) {
+    return res.status(400).json({ success: false, message: error.message });
   }
+  const update = {
+    title: String(req.body.title).trim(),
+    description: String(req.body.description).trim(),
+    stockists: stockistIds,
+  };
+  if (["draft", "released", "paused"].includes(req.body.status)) {
+    update.status = req.body.status;
+  }
+  if (update.status === "released") update.releasedAt = new Date();
+  const ad = await Ad.findByIdAndUpdate(
+    req.params.id,
+    { $set: update },
+    {
+      new: true,
+      runValidators: true,
+    },
+  );
+  if (!ad)
+    return res.status(404).json({ success: false, message: "Ad not found." });
+  return res.json({ success: true, data: ad });
 });
 
-// POST /api/ads/:id/impression — allow anonymous impressions for public pages.
-router.post("/:id/impression", optionalAuthenticate, async (req, res) => {
-  try {
-    await Ad.findByIdAndUpdate(req.params.id, { $inc: { impressionCount: 1 } });
-    return res.json({ success: true });
-  } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to record impression." });
-  }
-});
+const setStatus = (status) => async (req, res) => {
+  const update = {
+    status,
+    ...(status === "released" ? { releasedAt: new Date() } : {}),
+  };
+  const ad = await Ad.findByIdAndUpdate(
+    req.params.id,
+    { $set: update },
+    { new: true },
+  );
+  if (!ad)
+    return res.status(404).json({ success: false, message: "Ad not found." });
+  return res.json({ success: true, data: ad });
+};
 
-// PATCH /api/ads/:id — admin: toggle active or update title/expiry
-router.patch("/:id", authenticate, isAdmin, async (req, res) => {
-  try {
-    const { isActive, title, expiresAt } = req.body || {};
-    const update = {};
-    if (typeof isActive === "boolean") update.isActive = isActive;
-    if (title) update.title = String(title).trim();
-    if (expiresAt !== undefined)
-      update.expiresAt = expiresAt ? new Date(expiresAt) : null;
-    const ad = await Ad.findByIdAndUpdate(
-      req.params.id,
-      { $set: update },
-      { new: true },
-    );
-    if (!ad)
-      return res.status(404).json({ success: false, message: "Ad not found." });
-    return res.json({
-      success: true,
-      data: mapAdMediaUrls(req, ad.toObject()),
-    });
-  } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to update ad." });
-  }
-});
-
-// DELETE /api/ads/:id — admin: delete ad
+router.patch("/:id/release", authenticate, isAdmin, setStatus("released"));
+router.patch("/:id/pause", authenticate, isAdmin, setStatus("paused"));
 router.delete("/:id", authenticate, isAdmin, async (req, res) => {
-  try {
-    const ad = await Ad.findByIdAndDelete(req.params.id);
-    if (!ad)
-      return res.status(404).json({ success: false, message: "Ad not found." });
-    return res.json({ success: true });
-  } catch (err) {
-    return res
-      .status(500)
-      .json({ success: false, message: "Failed to delete ad." });
-  }
+  const ad = await Ad.findByIdAndDelete(req.params.id);
+  if (!ad)
+    return res.status(404).json({ success: false, message: "Ad not found." });
+  return res.json({ success: true });
 });
 
 module.exports = router;
