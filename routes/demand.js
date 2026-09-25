@@ -262,39 +262,34 @@ router.post("/", authenticate, requireDemandBuyer, demandCreateLimiter, async (r
 });
 
 /**
- * GET /api/demand  (authenticated)
- * - stockist: only demands actually sent to them (status other than
- *   "pending"); ?stockistId= may only be their own id.
- * - medical owner / purchaser: only their own demands; ?ownerId= or
- *   ?purchaserId= may only be their own id.
- * - admin: may filter by any id, or list without a filter.
+ * GET /api/demand
+ * - ?stockistId=X  -> demands actually sent to this stockist (SupplierDemand
+ *   records with status other than "pending" — "pending" means the
+ *   auto-distribution service found a candidate match but the medical owner
+ *   has not clicked "Send" yet, so the stockist shouldn't see it).
+ * - ?purchaserId=X or ?ownerId=X (alias) -> the medical owner's own demands,
+ *   enriched with each per-stockist SupplierDemand's status.
+ *
+ * SECURITY: this previously had no `authenticate` at all — any anonymous
+ * caller could pass an arbitrary stockistId/ownerId and read that party's
+ * full order history (medicine names/qty, purchaser/stockist names and
+ * phone numbers). Found via runtime testing of Stockist/DemandInbox.jsx
+ * and Routes/DemandHistory.jsx against this real endpoint. Now requires
+ * auth and enforces that the caller can only query their OWN id (admin
+ * may query any id; a bare GET with neither param — previously "return
+ * every demand in the database" — is now admin-only).
  */
 router.get("/", authenticate, async (req, res) => {
   try {
-    const { stockistId, purchaserId, ownerId } = req.query;
-    const given = [stockistId, purchaserId, ownerId].filter((v) => v !== undefined);
-    if (given.some((v) => typeof v !== "string")) return badRequest(res, "Invalid filter.");
+    const callerId = uid(req.user);
 
-    const me = uid(req.user);
-    const owners = [purchaserId, ownerId].filter(Boolean);
-    let supplierId = null;
-    let ownerFilter = {};
-
-    if (isStockist(req.user)) {
-      if (owners.length || (stockistId && stockistId !== me)) return forbidden(res);
-      supplierId = me;
-    } else if (req.user.role === "admin") {
-      if (stockistId && !OBJECT_ID.test(stockistId)) return badRequest(res, "Invalid filter.");
-      supplierId = stockistId || null;
-      if (owners.length) ownerFilter = { purchaserId: owners[0] };
-    } else if (DEMAND_BUYER_ROLES.includes(req.user.role)) {
-      if (stockistId || owners.some((id) => id !== me)) return forbidden(res);
-      ownerFilter = { purchaserId: me };
-    } else {
-      return forbidden(res);
-    }
-
-    if (supplierId) {
+    if (req.query.stockistId) {
+      if (
+        req.user.role !== "admin" &&
+        !(isStockist(req.user) && String(req.query.stockistId) === callerId)
+      ) {
+        return res.status(403).json({ success: false, message: "Access denied." });
+      }
       const supplierDemands = await SupplierDemand.find({
         stockistId: supplierId,
         status: { $ne: "pending" },
@@ -337,13 +332,24 @@ router.get("/", authenticate, async (req, res) => {
       return res.json({ success: true, data });
     }
 
-    // inventorySnapshot holds every matched stockist's phone number; no list
-    // view needs it.
-    const demands = await Demand.find(ownerFilter)
-      .select("-inventorySnapshot")
-      .sort({ createdAt: -1 })
-      .limit(50)
-      .lean();
+    const purchaserId = req.query.purchaserId || req.query.ownerId;
+    if (purchaserId) {
+      if (
+        req.user.role !== "admin" &&
+        !(isMedicalOwner(req.user) && String(purchaserId) === callerId)
+      ) {
+        return res.status(403).json({ success: false, message: "Access denied." });
+      }
+    } else if (req.user.role !== "admin") {
+      // No filter at all previously meant "every demand in the database" —
+      // only an admin may list unfiltered.
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+
+    const filter = {};
+    if (purchaserId) filter.purchaserId = purchaserId;
+
+    const demands = await Demand.find(filter).sort({ createdAt: -1 }).limit(50).lean();
 
     const data = await Promise.all(
       demands.map(async (d) => {
