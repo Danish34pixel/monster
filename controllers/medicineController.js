@@ -7,10 +7,25 @@ const { describeError } = require("../utils/safeLog");
 
 exports.getMedicines = async (req, res) => {
   try {
-    const { page, limit } = pagination(req.query);
+    let { page = 1, limit = 10, stockist: stockistId } = req.query;
+    page = Number.parseInt(page, 10) || 1;
+    limit = Math.min(1000, Number.parseInt(limit, 10) || 10);
 
-    const totalMedicines = await Medicine.countDocuments();
-    const data = await Medicine.find()
+    // See the matching company endpoint: querying the global first page made
+    // stockist-linked medicines disappear once more than 10 records existed.
+    const filter = {};
+    if (stockistId) {
+      if (!mongoose.Types.ObjectId.isValid(String(stockistId))) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid stockist id",
+        });
+      }
+      filter.stockists = new mongoose.Types.ObjectId(String(stockistId));
+    }
+
+    const totalMedicines = await Medicine.countDocuments(filter);
+    const data = await Medicine.find(filter)
       .select(
         "name genericName manufacturer price category company companyName stockists stockistNames active createdAt updatedAt",
       )

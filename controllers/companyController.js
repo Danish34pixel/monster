@@ -6,10 +6,26 @@ const Medicine = require("../models/Medicine");
 
 exports.getCompanies = async (req, res) => {
   try {
-    const { page, limit } = pagination(req.query);
+    let { page = 1, limit = 10, stockist: stockistId } = req.query;
+    page = Number.parseInt(page, 10) || 1;
+    limit = Math.min(1000, Math.max(1, Number.parseInt(limit, 10) || 10));
 
-    const totalCompanies = await Company.countDocuments();
-    const data = await Company.find()
+    // The stockist dashboard must not depend on a company appearing in the
+    // first global page of results.  Keep the normal list behaviour intact,
+    // but allow it to request only companies assigned to one stockist.
+    const filter = {};
+    if (stockistId) {
+      if (!mongoose.Types.ObjectId.isValid(String(stockistId))) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid stockist id",
+        });
+      }
+      filter.stockists = new mongoose.Types.ObjectId(String(stockistId));
+    }
+
+    const totalCompanies = await Company.countDocuments(filter);
+    const data = await Company.find(filter)
       .select(
         "name description active stockists stockistNames stockistName createdAt updatedAt",
       )
