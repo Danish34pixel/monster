@@ -38,13 +38,14 @@ const StockistSchema = new mongoose.Schema(
     profileImageUrl: { type: String, trim: true },
     roleType: { type: String, trim: true, maxlength: 40 },
     cntxNumber: { type: String, trim: true, maxlength: 40 },
-    approved: { type: Boolean, default: true },
+    approved: { type: Boolean, default: false },
     declined: { type: Boolean, default: false },
     declinedAt: Date,
     status: {
       type: String,
-      enum: ["processing", "approved", "declined"],
-      default: "approved",
+      // "processing" kept so legacy documents stay valid.
+      enum: ["pending", "processing", "approved", "declined"],
+      default: "pending",
     },
     approvedAt: Date,
     approvedBy: { type: String, trim: true },

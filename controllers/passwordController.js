@@ -1,7 +1,10 @@
 const bcrypt = require("bcryptjs");
 const { sendMail } = require("../utils/mailer");
 const { buildPasswordResetEmail } = require("../utils/emailTemplete");
-const { hashToken, RESET_TOKEN_TTL_MS } = require("../utils/passwordResetToken");
+const {
+  hashToken,
+  RESET_TOKEN_TTL_MS,
+} = require("../utils/passwordResetToken");
 const {
   timingSafeStringsEqual,
   displayNameFor,
@@ -13,10 +16,12 @@ const {
 // routes/resetPasswordPage.js (GET/POST /reset-password/:token) — so the
 // emailed link no longer depends on a separately-hosted frontend at all.
 // Override via RESET_PASSWORD_BASE_URL for local/staging testing (e.g.
-// http://localhost:5002); defaults to the real production API domain so a
+// https://api.medi-trap.com); defaults to the real production API domain so a
 // missing/misconfigured env var can never silently produce a localhost link.
 function resetPasswordPageBaseUrl() {
-  const base = (process.env.RESET_PASSWORD_BASE_URL || "https://api.medi-trap.com").replace(/\/+$/, "");
+  const base = (
+    process.env.RESET_PASSWORD_BASE_URL || "https://api.medi-trap.com"
+  ).replace(/\/+$/, "");
   console.log("resetPasswordPageBaseUrl() result:", base);
   return base;
 }
@@ -31,7 +36,9 @@ async function forgotPassword(req, res) {
     const found = await findAccountByEmail(email);
     // Never reveal whether the email exists — same response either way.
     if (!found) {
-      return res.status(200).json({ success: true, message: GENERIC_FORGOT_MESSAGE });
+      return res
+        .status(200)
+        .json({ success: true, message: GENERIC_FORGOT_MESSAGE });
     }
 
     // Instance method (shared across User/Stockist/Purchaser/Staff via the
@@ -76,11 +83,15 @@ async function forgotPassword(req, res) {
       });
     }
 
-    return res.status(200).json({ success: true, message: GENERIC_FORGOT_MESSAGE });
+    return res
+      .status(200)
+      .json({ success: true, message: GENERIC_FORGOT_MESSAGE });
   } catch (err) {
     console.error("forgotPassword error:", err && err.message);
     // Still return the generic response — no information leakage on error either.
-    return res.status(200).json({ success: true, message: GENERIC_FORGOT_MESSAGE });
+    return res
+      .status(200)
+      .json({ success: true, message: GENERIC_FORGOT_MESSAGE });
   }
 }
 
@@ -95,24 +106,38 @@ async function resetPasswordWithToken(req, res) {
     const { password, confirmPassword } = req.body;
 
     if (!token || token.length < 20) {
-      return res.status(400).json({ success: false, message: "Invalid or expired reset link." });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid or expired reset link." });
     }
 
     if (password !== confirmPassword) {
-      return res.status(400).json({ success: false, message: "Passwords do not match." });
+      return res
+        .status(400)
+        .json({ success: false, message: "Passwords do not match." });
     }
 
     const hashedIncoming = hashToken(token);
     const found = await findAccountByResetToken(hashedIncoming);
 
-    if (!found || !found.account.resetPasswordToken || !found.account.resetPasswordExpires) {
-      return res.status(400).json({ success: false, message: "Invalid or expired reset link." });
+    if (
+      !found ||
+      !found.account.resetPasswordToken ||
+      !found.account.resetPasswordExpires
+    ) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid or expired reset link." });
     }
 
     // Belt-and-braces: confirm the stored hash matches via a timing-safe
     // comparison even though the DB lookup already matched on it exactly.
-    if (!timingSafeStringsEqual(hashedIncoming, found.account.resetPasswordToken)) {
-      return res.status(400).json({ success: false, message: "Invalid or expired reset link." });
+    if (
+      !timingSafeStringsEqual(hashedIncoming, found.account.resetPasswordToken)
+    ) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid or expired reset link." });
     }
 
     if (new Date(found.account.resetPasswordExpires).getTime() < Date.now()) {
@@ -122,7 +147,10 @@ async function resetPasswordWithToken(req, res) {
         { $unset: { resetPasswordToken: "", resetPasswordExpires: "" } },
         { strict: false },
       );
-      return res.status(400).json({ success: false, message: "This reset link has expired. Please request a new one." });
+      return res.status(400).json({
+        success: false,
+        message: "This reset link has expired. Please request a new one.",
+      });
     }
 
     const account = await found.model
@@ -133,10 +161,16 @@ async function resetPasswordWithToken(req, res) {
     account.clearPasswordResetToken();
     await account.save({ validateModifiedOnly: true });
 
-    return res.json({ success: true, message: "Password reset successful. Please sign in with your new password." });
+    return res.json({
+      success: true,
+      message:
+        "Password reset successful. Please sign in with your new password.",
+    });
   } catch (err) {
     console.error("resetPasswordWithToken error:", err && err.message);
-    return res.status(500).json({ success: false, message: "Server error. Please try again." });
+    return res
+      .status(500)
+      .json({ success: false, message: "Server error. Please try again." });
   }
 }
 
@@ -149,7 +183,9 @@ async function resetPassword(req, res) {
 
     const found = await findAccountByEmail(email);
     if (!found) {
-      return res.status(400).json({ success: false, message: "Invalid token or email" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid token or email" });
     }
 
     const user = await found.model
@@ -157,7 +193,9 @@ async function resetPassword(req, res) {
       .select("+resetPasswordToken +resetPasswordExpires +password");
 
     if (!user || !user.resetPasswordToken || !user.resetPasswordExpires) {
-      return res.status(400).json({ success: false, message: "Invalid token or email" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid token or email" });
     }
 
     if (new Date(user.resetPasswordExpires).getTime() < Date.now()) {
@@ -166,7 +204,9 @@ async function resetPassword(req, res) {
 
     const hashedIncoming = hashToken(token);
     if (!timingSafeStringsEqual(hashedIncoming, user.resetPasswordToken)) {
-      return res.status(400).json({ success: false, message: "Invalid token or email" });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid token or email" });
     }
 
     user.password = await bcrypt.hash(newPassword, 12);

@@ -64,7 +64,8 @@ console.log(
   "dotenv check -> SMTP_USER present:",
   Boolean(process.env.SMTP_USER || process.env.EMAIL_USER),
   "| SMTP_PASS length:",
-  (process.env.SMTP_PASS || process.env.EMAIL_PASS || "").replace(/\s+/g, "").length,
+  (process.env.SMTP_PASS || process.env.EMAIL_PASS || "").replace(/\s+/g, "")
+    .length,
 );
 
 // Confirms the deployed process actually has FRONTEND_URL in memory right
@@ -245,7 +246,8 @@ app.use(
         // Accept origins like http://192.168.x.y(:port) or http://10.x.x.x(:port)
         const localLanRegex =
           /^https?:\/\/(?:192\.168|10|172\.(1[6-9]|2\d|3[0-1]))(?:\.\d{1,3}){2}(?::\d+)?$/;
-        if (isDevelopment && localLanRegex.test(origin)) return callback(null, true);
+        if (isDevelopment && localLanRegex.test(origin))
+          return callback(null, true);
       } catch (e) {
         // ignore
       }

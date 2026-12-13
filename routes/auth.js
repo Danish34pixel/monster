@@ -346,14 +346,15 @@ router.post(
         aadharCard: aadharRes.url,
         imagePublicId: imgRes.public_id,
         aadharPublicId: aadharRes.public_id,
-        approved: true,
-        approvalStatus: "approved",
+        approved: false,
+        approvalStatus: "pending",
         ...workplace,
       });
 
       return res.status(201).json({
         success: true,
-        message: "Staff registration successful",
+        message: "Registration submitted. Your account is under verification by your organization.",
+        status: "pending",
         user: sanitizeUser(staff, "staff"),
       });
     } catch (error) {
@@ -372,10 +373,31 @@ router.post(
   cleanupUploads,
 );
 
+router.get("/staff-status/:id", async (req, res) => {
+  try {
+    if (!/^[a-fd]{24}$/i.test(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    }
+    const staff = await Staff.findById(req.params.id)
+      .select("approvalStatus workForName")
+      .lean();
+    if (!staff) return res.status(404).json({ success: false, message: "Not found" });
+    return res.json({
+      success: true,
+      status: staff.approvalStatus || "approved",
+      workForName: staff.workForName,
+    });
+  } catch {
+    return res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
 router.post(
   "/login",
   authLimiter,
-  validateBody(loginSchema),
+  validateBody(loginSchema, {
+    failure: { status: 401, message: "Invalid credentials" },
+  }),
   async (req, res) => {
     try {
       const { email, password, role } = req.body;

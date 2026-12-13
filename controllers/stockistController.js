@@ -326,18 +326,19 @@ exports.registerStockist = async (req, res) => {
       }
     }
 
-    payload.status = "approved";
-    payload.approved = true;
+    // Self-registration must be verified by an admin before the stockist can
+    // log in (login rejects any status other than "approved"). No tokens are
+    // issued until then; the client waits on GET /api/auth/status/:id.
+    payload.status = "pending";
+    payload.approved = false;
     payload.declined = false;
 
     const stockist = await Stockist.create(payload);
-    const tokenPayload = buildTokenPayload(stockist, "stockist");
 
     return res.status(201).json({
       success: true,
+      message: "Registration received. Your account is pending admin approval.",
       data: sanitizeStockist(stockist),
-      accessToken: issueAccessToken(tokenPayload),
-      refreshToken: issueRefreshToken(tokenPayload),
     });
   } catch (err) {
     if (String(err.message || "").includes("already in use")) {

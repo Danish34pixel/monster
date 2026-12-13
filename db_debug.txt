@@ -31,3 +31,7 @@
 [2026-04-19T17:09:00.638Z] Medicine 'werfft' linked to 1 stockists
 [2026-09-13T19:55:28.548Z] Created medicine: Sitawise D 1789329328 (6aa6ffb0efd718a633f3c1aa)
 [2026-09-13T19:55:28.580Z] Medicine 'Sitawise D 1789329328' linked to 1 stockists
+[2026-12-13T17:05:18.308Z] createCompany req.body: {"name":"gmp","stockists":["69de9bc1ec5f2463784537b4"]}
+[2026-12-13T17:05:18.968Z] Result - Name: gmp, Stockists: [69de9bc1ec5f2463784537b4], Names: [Amit Marketing]
+[2026-12-13T17:05:45.773Z] Created medicine: dawa (6b1ed069d867c7a7a48d6f01)
+[2026-12-13T17:05:45.912Z] Medicine 'dawa' linked to 1 stockists
