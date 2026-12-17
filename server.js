@@ -197,8 +197,7 @@ const corsOptions = {
   // Allow the production frontend by default (Vercel URL). The FRONTEND_URL
   // environment variable can override this for other deployments.
   origin: [
-    process.env.FRONTEND_URL || "https://medi-trap-frontend.vercel.app",
-    "http://localhost:5173",
+    process.env.FRONTEND_URL || "http://localhost:5173",
   ],
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -207,7 +206,7 @@ const corsOptions = {
 
 // Robust origin echo middleware: read allowed origins from FRONTEND_URLS
 // (comma-separated) or FRONTEND_URL (single).
-const DEFAULT_FRONTEND = "https://medi-trap-frontend.vercel.app";
+const DEFAULT_FRONTEND = process.env.FRONTEND_URL || "http://localhost:5173";
 // Include common local dev origins only in development.
 const DEV_FRONTENDS = [
   "http://localhost:5173",
@@ -342,6 +341,8 @@ app.use(
 app.use(hpp());
 
 // Serve uploads in all environments (required for ad media)
+// Public legal pages (privacy policy, terms, account deletion) for store listings
+app.use("/legal", express.static(path.join(__dirname, "public", "legal")));
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
 
 // Request logging middleware
@@ -365,7 +366,7 @@ app.use("/api/purchaser", purchaserRoutes);
 // Mount placeholder routes for frontend
 app.use("/api/stockist", stockistRoutes);
 app.use("/api/medicine", requireActiveAccount, medicineRoutes);
-app.use("/api/company", companyRoutes);
+app.use("/api/company", requireActiveAccount, companyRoutes);
 // Mount public user routes (list/get) and admin approve/decline endpoints
 app.use("/api/user", userRoutes);
 // Mount staff routes
@@ -379,9 +380,9 @@ app.use("/api/demand", requireActiveAccount, demandRoutes);
 // Mount urgent request routes
 app.use("/api/urgent-request", requireActiveAccount, urgentRequestRoutes);
 // Mount ads routes
-app.use("/api/ads", adsRoutes);
+app.use("/api/ads", requireActiveAccount, adsRoutes);
 // Mount announcements routes
-app.use("/api/announcements", announcementsRoutes);
+app.use("/api/announcements", requireActiveAccount, announcementsRoutes);
 app.use("/api/payment", require("./routes/payment"));
 app.use("/api/admin", require("./routes/admin"));
 

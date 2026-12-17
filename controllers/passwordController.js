@@ -20,7 +20,9 @@ const {
 // missing/misconfigured env var can never silently produce a localhost link.
 function resetPasswordPageBaseUrl() {
   const base = (
-    process.env.RESET_PASSWORD_BASE_URL || "https://api.medi-trap.com"
+    process.env.RESET_PASSWORD_BASE_URL ||
+    process.env.BACKEND_URL ||
+    `http://localhost:${process.env.PORT || 5002}`
   ).replace(/\/+$/, "");
   console.log("resetPasswordPageBaseUrl() result:", base);
   return base;

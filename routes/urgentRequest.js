@@ -3,6 +3,8 @@ const router = express.Router();
 const UrgentRequest = require("../models/UrgentRequest");
 const UrgentRequestMessage = require("../models/UrgentRequestMessage");
 const User = require("../models/User");
+const ChatReport = require("../models/ChatReport");
+const ChatBlock = require("../models/ChatBlock");
 const Purchaser = require("../models/Purchaser");
 const { authenticate } = require("../middleware/auth");
 const { acceptLimiter } = require("../middleware/rateLimiters");
@@ -408,9 +410,12 @@ router.get("/:id/messages", authenticate, async (req, res) => {
       );
     }
 
-    const messages = await UrgentRequestMessage.find({ requestId: req.params.id })
+    const blocks = await ChatBlock.find({ blockerId: viewerId }).select("blockedId").lean();
+    const blockedIds = new Set(blocks.map((b) => String(b.blockedId)));
+    const all = await UrgentRequestMessage.find({ requestId: req.params.id })
       .sort({ createdAt: 1 })
       .lean();
+    const messages = all.filter((m) => !blockedIds.has(String(m.senderId)));
     return res.json({ success: true, data: messages });
   } catch (err) {
     console.error("UrgentRequest messages GET error:", err);
@@ -440,6 +445,10 @@ router.post("/:id/messages", authenticate, async (req, res) => {
     if (!text || !String(text).trim()) {
       return res.status(400).json({ success: false, message: "text is required." });
     }
+    const otherId = isOwner ? request.acceptedBy : request.createdBy;
+    if (otherId && (await ChatBlock.exists({ blockerId: otherId, blockedId: uid(req.user) }))) {
+      return res.status(403).json({ success: false, message: "You cannot send messages in this chat." });
+    }
     const senderRole = isOwner ? "user" : "purchaser";
     const senderName = isOwner
       ? req.user.medicalName || req.user.ownerName || req.user.email
@@ -456,6 +465,60 @@ router.post("/:id/messages", authenticate, async (req, res) => {
   } catch (err) {
     console.error("UrgentRequest messages POST error:", err);
     return res.status(500).json({ success: false, message: "Failed to send message." });
+  }
+});
+
+// ── Chat: report a message / block a user ────────────────────────────────────
+
+router.post("/:id/report", authenticate, async (req, res) => {
+  try {
+    const request = await UrgentRequest.findById(req.params.id).lean();
+    if (!request) return res.status(404).json({ success: false, message: "Request not found." });
+    const { isOwner, isAcceptor } = await assertAccess(request, req);
+    if (!isOwner && !isAcceptor) {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+    const { messageId, reason } = req.body || {};
+    const msg = messageId
+      ? await UrgentRequestMessage.findOne({ _id: messageId, requestId: req.params.id }).lean()
+      : null;
+    if (!msg || String(msg.senderId) === uid(req.user)) {
+      return res.status(400).json({ success: false, message: "Invalid message." });
+    }
+    await ChatReport.create({
+      reporterId: uid(req.user),
+      reportedUserId: msg.senderId,
+      requestId: req.params.id,
+      messageId: msg._id,
+      messageText: msg.text,
+      reason: String(reason || "").slice(0, 300),
+    });
+    return res.status(201).json({ success: true, message: "Report submitted. Our team will review it." });
+  } catch (err) {
+    console.error("UrgentRequest report error:", err);
+    return res.status(500).json({ success: false, message: "Failed to submit report." });
+  }
+});
+
+router.post("/:id/block", authenticate, async (req, res) => {
+  try {
+    const request = await UrgentRequest.findById(req.params.id).lean();
+    if (!request) return res.status(404).json({ success: false, message: "Request not found." });
+    const { isOwner, isAcceptor } = await assertAccess(request, req);
+    if (!isOwner && !isAcceptor) {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+    const blockedId = isOwner ? request.acceptedBy : request.createdBy;
+    if (!blockedId) return res.status(400).json({ success: false, message: "Nobody to block." });
+    await ChatBlock.updateOne(
+      { blockerId: uid(req.user), blockedId },
+      { $setOnInsert: { blockerId: uid(req.user), blockedId } },
+      { upsert: true },
+    );
+    return res.json({ success: true, message: "User blocked." });
+  } catch (err) {
+    console.error("UrgentRequest block error:", err);
+    return res.status(500).json({ success: false, message: "Failed to block user." });
   }
 });
 

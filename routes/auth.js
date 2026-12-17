@@ -450,8 +450,8 @@ router.post(
         const acctStatus = user.accountStatus;
         if (acctStatus && acctStatus !== "active") {
           const messages = {
-            pending_payment: "Please complete your subscription payment to access your account.",
-            pending_admin_verification: "Payment received. Your account is awaiting admin verification.",
+            pending_payment: "Your account is not active yet. Please contact support for help with your access.",
+            pending_admin_verification: "Your account is awaiting admin verification.",
             rejected: "Your account has been rejected. Please contact support.",
           };
           logEvent(user._id, account.role === "purchaser" ? "Purchaser" : "User", "login_blocked", {
@@ -485,7 +485,7 @@ router.post(
             const payload = buildTokenPayload(user, account.role);
             return res.status(403).json({
               success: false,
-              message: "Your subscription has expired. Please renew to continue.",
+              message: "Your access has expired. Please contact support for help with your account.",
               accountStatus: "subscription_expired",
               subscriptionEndDate: user.subscriptionEndDate,
               accessToken: issueAccessToken(payload),
@@ -513,7 +513,7 @@ router.post(
             return res.status(403).json({
               success: false,
               message:
-                "Your 90-day free trial has ended. Please complete payment via /api/payment/create-order to continue.",
+                "Your trial period has ended. Please contact support for help with your account.",
               accountStatus: "pending_payment",
               trialActive: false,
               paymentRequired: true,
@@ -568,6 +568,13 @@ router.post(
           .json({ success: false, message: "Invalid refresh token" });
       }
 
+      const { evaluateAccess } = require("../middleware/auth");
+      const blocked = await evaluateAccess({
+        ...account.user.toObject(),
+        role: decoded.role,
+      });
+      if (blocked) return res.status(403).json(blocked.body);
+
       const payload = buildTokenPayload(account.user, decoded.role);
       return res.json({
         success: true,
@@ -581,6 +588,18 @@ router.post(
     }
   },
 );
+
+// Permanent self-service account deletion (required by Apple 5.1.1(v) / Google Play).
+router.delete("/me", authenticate, async (req, res) => {
+  try {
+    await require("../utils/accountDeletion").deleteAccount(req.user);
+    return res.json({ success: true, message: "Account deleted" });
+  } catch (err) {
+    return res
+      .status(err.status || 500)
+      .json({ success: false, message: err.status ? err.message : "Failed to delete account" });
+  }
+});
 
 router.get("/me", authenticate, async (req, res) => {
   return res.json({

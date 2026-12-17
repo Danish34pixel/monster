@@ -151,45 +151,69 @@ function accountModelForRole(role) {
   return role === "purchaser" ? Purchaser : User;
 }
 
-const requireActiveAccount = async (req, res, next) => {
-  if (!req.user) return next();
-  if (!SUBSCRIPTION_ROLES.has(req.user.role)) return next();
+// Returns null if the account may use the app, else { body } for a 403.
+// Applies to subscription roles only (medical owner / purchaser).
+async function evaluateAccess(user) {
+  if (!user || !SUBSCRIPTION_ROLES.has(user.role)) return null;
+  const status = user.accountStatus;
 
-  const status = req.user.accountStatus;
-
-  // Lazily expire an in-progress trial before evaluating access. Only
-  // applies to accounts that are on a trial and have never completed a
-  // real paid subscription (subscriptionEndDate is set once they have).
-  if (status === "active" && !req.user.subscriptionEndDate) {
-    const trial = checkTrialStatus(req.user);
+  // Lazily expire an in-progress trial (only for accounts that never paid).
+  if (status === "active" && !user.subscriptionEndDate) {
+    const trial = checkTrialStatus(user);
     if (trial.applicable && !trial.trialActive) {
-      const Model = accountModelForRole(req.user.role);
-      await Model.findByIdAndUpdate(req.user._id, {
+      const Model = accountModelForRole(user.role);
+      await Model.findByIdAndUpdate(user._id, {
         isTrialActive: false,
         paymentRequired: true,
         accountStatus: "pending_payment",
       }).catch(() => {});
-
-      return res.status(403).json({
-        success: false,
-        message:
-          "Your 90-day free trial has ended. Please complete payment via /api/payment/create-order to continue.",
-        accountStatus: "pending_payment",
-        trialActive: false,
-        paymentRequired: true,
-        trialEndDate: trial.trialEndDate,
-      });
+      return {
+        body: {
+          success: false,
+          message: "Your trial period has ended. Please contact support for help with your account.",
+          accountStatus: "pending_payment",
+          trialActive: false,
+          paymentRequired: true,
+          trialEndDate: trial.trialEndDate,
+        },
+      };
     }
   }
 
-  if (status && status !== "active") {
-    return res.status(403).json({
-      success: false,
-      message: "Account not yet active.",
-      accountStatus: status,
-    });
+  // Paid subscription that has run out.
+  if (status === "active" && user.subscriptionEndDate && new Date(user.subscriptionEndDate) < new Date()) {
+    return {
+      body: {
+        success: false,
+        message: "Your access has expired. Please contact support for help with your account.",
+        accountStatus: "subscription_expired",
+        subscriptionEndDate: user.subscriptionEndDate,
+      },
+    };
   }
-  return next();
+
+  if (status && status !== "active") {
+    return {
+      body: { success: false, message: "Account not yet active.", accountStatus: status },
+    };
+  }
+  return null;
+}
+
+// Mounted at app level (before route-level authenticate), so it resolves the
+// bearer token itself. Anonymous requests pass through; routes still enforce
+// their own authenticate. Billing/auth routes are intentionally not gated so
+// expired users can still renew on the website or delete their account.
+const requireActiveAccount = (req, res, next) => {
+  optionalAuthenticate(req, res, async () => {
+    try {
+      const blocked = await evaluateAccess(req.user);
+      if (blocked) return res.status(403).json(blocked.body);
+      return next();
+    } catch (err) {
+      return next(err);
+    }
+  });
 };
 
 module.exports = {
@@ -198,4 +222,5 @@ module.exports = {
   isAdmin,
   isAdminOrStockist,
   requireActiveAccount,
+  evaluateAccess,
 };

@@ -121,3 +121,11 @@ Thumbs.db
 
 # PM2 logs
 .pm2/
+
+# Never publish env templates (they have held real secrets)
+.env.example
+
+# Local debug dumps
+db_debug.txt
+global_error.txt
+test-output.txt
