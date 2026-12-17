@@ -1,1 +1,0 @@
-[REDACTED] Test output removed to avoid leaking secrets in repository logs.
