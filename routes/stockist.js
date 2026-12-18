@@ -18,7 +18,7 @@ router.get("/by-medicine", stockistController.searchByMedicine);
 router.get("/me", authenticate, stockistController.getMyProfile);
 router.get("/:id", authenticate, stockistController.getStockistById);
 
-router.post("/", authenticate, validateBody(stockistCreateSchema), stockistController.createStockist);
+router.post("/", authenticate, isAdmin, validateBody(stockistCreateSchema), stockistController.createStockist);
 
 router.post(
   "/register",

@@ -276,6 +276,16 @@ exports.createStockist = async (req, res) => {
     payload.approved = true;
     payload.declined = false;
 
+    // Admin-created (this route is admin-only): onboarding fee waived,
+    // monthly maintenance still applies from one month after creation.
+    // Set server-side only; request body fields are never copied here.
+    const now = new Date();
+    payload.registrationFeeStatus = "paid";
+    payload.registrationFeeWaived = true;
+    payload.registrationPaidAt = now;
+    payload.maintenanceRequired = true;
+    payload.maintenanceNextDueDate = addOneMonth(now);
+
     const stockist = await Stockist.create(payload);
     return res
       .status(201)
