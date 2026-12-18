@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const Razorpay = require("razorpay");
 const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
+const Payment = require("../models/Payment");
 const { getPlan, isValidPlanKey } = require("../config/subscriptionPlans");
 const { logEvent } = require("../utils/eventLog");
 
@@ -16,6 +17,20 @@ const getRazorpay = () => {
   return _razorpay;
 };
 
+// Never log whole provider errors; keep only the description.
+const safeMsg = (err) =>
+  String((err && err.error && err.error.description) || (err && err.message) || "unknown").slice(0, 200);
+
+function safeEqualHex(a, b) {
+  try {
+    const x = Buffer.from(String(a), "hex");
+    const y = Buffer.from(String(b), "hex");
+    return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
+  } catch (e) {
+    return false;
+  }
+}
+
 async function resolveAccount(userId, role) {
   if (role === "purchaser") {
     const p = await Purchaser.findById(userId);
@@ -24,6 +39,8 @@ async function resolveAccount(userId, role) {
   const u = await User.findById(userId);
   return u ? { doc: u, model: "User" } : null;
 }
+
+const toRole = (model) => (model === "Purchaser" ? "purchaser" : "user");
 
 function applySubscription(doc, planKey) {
   const plan = getPlan(planKey);
@@ -42,12 +59,150 @@ function applySubscription(doc, planKey) {
   doc.accountStatus = "active";
   doc.paymentRequired = false;
   doc.isTrialActive = false;
+  return { start: doc.subscriptionStartDate, end: doc.subscriptionEndDate };
+}
+
+// Orders created before the Payment collection existed live only on the
+// account document; adopt them so in-flight payments still settle.
+async function adoptLegacyOrder(account, orderId) {
+  const { doc, model } = account;
+  if (!doc || doc.razorpayOrderId !== orderId || !isValidPlanKey(doc.pendingPlanKey)) return null;
+  const plan = getPlan(doc.pendingPlanKey);
+  try {
+    return await Payment.create({
+      userId: doc._id,
+      userModel: model,
+      planKey: doc.pendingPlanKey,
+      paymentType: doc.paidAt ? "subscription" : "onboarding",
+      amount: plan.amount,
+      currency: "INR",
+      razorpayOrderId: orderId,
+    });
+  } catch (e) {
+    return Payment.findOne({ razorpayOrderId: orderId });
+  }
+}
+
+/**
+ * The single place a subscription is granted (verify endpoint and webhook both
+ * call it). Never trusts the browser: the payment is fetched from Razorpay and
+ * must be captured, for this order, amount and currency. Activation is claimed
+ * atomically on the Payment record, so it can happen at most once per order.
+ * Returns { ok, status, code, message, retryable?, duplicate?, doc? }.
+ */
+async function settlePayment({ orderId, paymentId, account, via }) {
+  let rec = await Payment.findOne({ razorpayOrderId: orderId });
+  if (!rec && account) rec = await adoptLegacyOrder(account, orderId);
+  if (!rec) {
+    return { ok: false, status: 400, code: "unknown_order", message: "Order does not belong to this account" };
+  }
+
+  if (account && (String(rec.userId) !== String(account.doc._id) || rec.userModel !== account.model)) {
+    return { ok: false, status: 400, code: "user_mismatch", message: "Order does not belong to this account" };
+  }
+  if (rec.activated) return { ok: true, duplicate: true, rec, doc: account && account.doc };
+
+  let prov;
+  try {
+    prov = await getRazorpay().payments.fetch(paymentId);
+  } catch (err) {
+    console.error("[payment] provider lookup failed:", safeMsg(err));
+    return {
+      ok: false,
+      status: 502,
+      code: "provider_unavailable",
+      retryable: true,
+      message: "Could not confirm the payment right now. If money was deducted it will be confirmed automatically.",
+    };
+  }
+
+  const mismatch = async (code) => {
+    await Payment.updateOne({ _id: rec._id, activated: false }, { $set: { failureReason: code } });
+    return { ok: false, status: 400, code, message: "Payment verification failed" };
+  };
+  if (!prov || prov.id !== paymentId || prov.order_id !== orderId) return mismatch("order_mismatch");
+  if (Number(prov.amount) !== rec.amount) return mismatch("amount_mismatch");
+  if (String(prov.currency || "").toUpperCase() !== String(rec.currency || "INR").toUpperCase()) {
+    return mismatch("currency_mismatch");
+  }
+
+  if (prov.status === "failed") {
+    await Payment.updateOne(
+      { _id: rec._id, activated: false },
+      {
+        $set: {
+          status: "failed",
+          failureReason: String(prov.error_description || prov.error_code || "payment_failed").slice(0, 200),
+          method: prov.method,
+        },
+      },
+    );
+    return { ok: false, status: 400, code: "payment_failed", message: "Payment was not successful." };
+  }
+  if (prov.status !== "captured") {
+    if (prov.status === "authorized") {
+      await Payment.updateOne({ _id: rec._id, activated: false }, { $set: { status: "authorized", method: prov.method } });
+    }
+    return {
+      ok: false,
+      status: 409,
+      code: `status_${prov.status}`,
+      retryable: true,
+      message: "Payment is not confirmed yet. If money was deducted it will be confirmed automatically.",
+    };
+  }
+
+  // Atomic claim: only one caller (verify or webhook) can win.
+  const now = new Date();
+  let claimed;
+  try {
+    claimed = await Payment.findOneAndUpdate(
+      { _id: rec._id, activated: false },
+      {
+        $set: {
+          activated: true,
+          status: "captured",
+          razorpayPaymentId: paymentId,
+          method: prov.method,
+          paidAt: now,
+          verifiedAt: now,
+          verifiedVia: via,
+        },
+      },
+      { new: true },
+    );
+  } catch (err) {
+    if (err && err.code === 11000) {
+      return { ok: false, status: 400, code: "payment_reused", message: "Payment verification failed" };
+    }
+    throw err;
+  }
+  if (!claimed) return { ok: true, duplicate: true, rec, doc: account && account.doc };
+
+  try {
+    const acct = account || (await resolveAccount(rec.userId, toRole(rec.userModel)));
+    if (!acct) throw new Error("account missing");
+    if (!getPlan(rec.planKey)) throw new Error("plan missing");
+    const dates = applySubscription(acct.doc, rec.planKey);
+    acct.doc.razorpayPaymentId = paymentId;
+    acct.doc.razorpayOrderId = orderId;
+    await acct.doc.save();
+    await Payment.updateOne(
+      { _id: rec._id },
+      { $set: { subscriptionStartDate: dates.start, subscriptionEndDate: dates.end } },
+    );
+    return { ok: true, rec: claimed, doc: acct.doc, model: acct.model };
+  } catch (err) {
+    // Release the claim so a retry (or the webhook) can finish the job.
+    await Payment.updateOne({ _id: rec._id }, { $set: { activated: false } }).catch(() => {});
+    throw err;
+  }
 }
 
 // POST /api/payment/create-order
 exports.createOrder = async (req, res) => {
   try {
-    const { planKey } = req.body;
+    const { planKey, amount } = req.body || {};
 
     if (!planKey || !isValidPlanKey(planKey)) {
       return res.status(400).json({
@@ -57,21 +212,17 @@ exports.createOrder = async (req, res) => {
     }
 
     const plan = getPlan(planKey);
+    // The price is always the server's. A client that sends a different
+    // amount is wrong or tampering; refuse instead of silently ignoring.
+    if (amount !== undefined && Number(amount) !== plan.amount) {
+      return res.status(400).json({ success: false, message: "Invalid amount for the selected plan" });
+    }
     const { _id: userId, role } = req.user;
 
     const resolved = await resolveAccount(userId, role);
     if (!resolved) return res.status(404).json({ success: false, message: "Account not found" });
 
     const { doc, model } = resolved;
-
-    // Allow re-purchase for renewal (expired or returning users)
-    // Block only if already paid AND subscription still active
-    if (
-      doc.paymentStatus === "paid" &&
-      doc.accountStatus !== "active" // still pending admin — don't block
-    ) {
-      // Already in pending_admin_verification — no need to re-pay
-    }
 
     // Receipt ≤ 40 chars: "r_" + last 8 of userId + "_" + last 8 of timestamp = 19 chars
     const receipt = `r_${String(userId).slice(-8)}_${Date.now().toString().slice(-8)}`;
@@ -83,6 +234,17 @@ exports.createOrder = async (req, res) => {
       notes: { planKey, userId: String(userId), role },
     });
 
+    await Payment.create({
+      userId,
+      userModel: model,
+      planKey,
+      paymentType: doc.paidAt ? "subscription" : "onboarding",
+      amount: plan.amount,
+      currency: "INR",
+      razorpayOrderId: order.id,
+    });
+
+    // Kept for backward compatibility with older records/webhooks.
     doc.razorpayOrderId = order.id;
     doc.pendingPlanKey = planKey;
     doc.planAmount = plan.amount;
@@ -104,7 +266,7 @@ exports.createOrder = async (req, res) => {
       plan: { key: planKey, label: plan.label, amount: plan.amount },
     });
   } catch (err) {
-    console.error("[payment] create-order error:", err.message, err);
+    console.error("[payment] create-order error:", safeMsg(err));
     return res.status(500).json({ success: false, message: "Failed to create payment order" });
   }
 };
@@ -112,7 +274,7 @@ exports.createOrder = async (req, res) => {
 // POST /api/payment/verify
 exports.verify = async (req, res) => {
   try {
-    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body;
+    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body || {};
     if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
       return res.status(400).json({ success: false, message: "Missing payment fields" });
     }
@@ -126,14 +288,7 @@ exports.verify = async (req, res) => {
     const resolved = await resolveAccount(userId, role);
     const model = resolved?.model || (role === "purchaser" ? "Purchaser" : "User");
 
-    // Guard against length mismatch before timingSafeEqual
-    const expBuf = Buffer.from(expected, "hex");
-    const sigBuf = Buffer.from(razorpay_signature, "hex");
-    const sigValid =
-      expBuf.length === sigBuf.length &&
-      crypto.timingSafeEqual(expBuf, sigBuf);
-
-    if (!sigValid) {
+    if (!safeEqualHex(expected, razorpay_signature)) {
       console.warn("[payment] signature mismatch userId:", userId);
       logEvent(userId, model, "payment_failed", {
         reason: "signature_mismatch",
@@ -143,30 +298,32 @@ exports.verify = async (req, res) => {
     }
 
     if (!resolved) return res.status(404).json({ success: false, message: "Account not found" });
-    const { doc } = resolved;
 
-    // The order must be the one we created for this account.
-    if (doc.razorpayOrderId !== razorpay_order_id) {
-      return res.status(400).json({ success: false, message: "Order does not belong to this account" });
-    }
-
-    // Idempotent per payment id (webhook may have processed it already).
-    if (doc.razorpayPaymentId !== razorpay_payment_id) {
-      const planKey = doc.pendingPlanKey;
-      if (!planKey || !isValidPlanKey(planKey)) {
-        return res.status(409).json({ success: false, message: "No pending plan for this order" });
-      }
-      applySubscription(doc, planKey);
-      doc.razorpayPaymentId = razorpay_payment_id;
-      await doc.save();
-    }
-
-    logEvent(userId, model, "payment_verified_signature", {
-      paymentId: razorpay_payment_id,
+    const r = await settlePayment({
       orderId: razorpay_order_id,
-      planKey: doc.subscriptionPlan,
+      paymentId: razorpay_payment_id,
+      account: resolved,
+      via: "verify",
     });
 
+    if (!r.ok) {
+      logEvent(userId, model, "payment_failed", {
+        reason: r.code,
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+      });
+      return res.status(r.status).json({ success: false, retryable: !!r.retryable, message: r.message });
+    }
+
+    if (!r.duplicate) {
+      logEvent(userId, model, "payment_verified_signature", {
+        paymentId: razorpay_payment_id,
+        orderId: razorpay_order_id,
+        planKey: resolved.doc.subscriptionPlan,
+      });
+    }
+
+    const doc = resolved.doc;
     return res.json({
       success: true,
       message: "Payment verified. Your account is active.",
@@ -175,7 +332,7 @@ exports.verify = async (req, res) => {
       subscriptionEndDate: doc.subscriptionEndDate,
     });
   } catch (err) {
-    console.error("[payment] verify error:", err.message, err);
+    console.error("[payment] verify error:", safeMsg(err));
     return res.status(500).json({ success: false, message: "Payment verification error" });
   }
 };
@@ -192,12 +349,7 @@ exports.webhook = async (req, res) => {
       .update(body)
       .digest("hex");
 
-    const expBuf = Buffer.from(expected, "hex");
-    const sigBuf = Buffer.from(signature, "hex");
-    if (
-      expBuf.length !== sigBuf.length ||
-      !crypto.timingSafeEqual(expBuf, sigBuf)
-    ) {
+    if (!safeEqualHex(expected, signature)) {
       return res.status(400).json({ success: false, message: "Webhook signature invalid" });
     }
 
@@ -216,51 +368,74 @@ exports.webhook = async (req, res) => {
       });
     }
 
-    if (!["payment.captured", "order.paid"].includes(event.event)) {
+    if (!["payment.captured", "order.paid", "payment.failed"].includes(event.event)) {
       return res.json({ success: true });
     }
 
-    const orderId =
-      event.payload?.payment?.entity?.order_id ||
-      event.payload?.order?.entity?.id;
-    const paymentId = event.payload?.payment?.entity?.id;
-    const notePlanKey =
-      event.payload?.payment?.entity?.notes?.planKey ||
-      event.payload?.order?.entity?.notes?.planKey;
-
+    const payEntity = event.payload?.payment?.entity;
+    const orderId = payEntity?.order_id || event.payload?.order?.entity?.id;
+    let paymentId = payEntity?.id;
     if (!orderId) return res.json({ success: true });
 
-    let doc = await User.findOne({ razorpayOrderId: orderId });
-    let model = "User";
-    if (!doc) {
-      doc = await Purchaser.findOne({ razorpayOrderId: orderId });
-      model = "Purchaser";
+    // Make sure this order is ours (adopt pre-Payment-collection orders).
+    let rec = await Payment.findOne({ razorpayOrderId: orderId });
+    if (!rec) {
+      let doc = await User.findOne({ razorpayOrderId: orderId });
+      let model = "User";
+      if (!doc) {
+        doc = await Purchaser.findOne({ razorpayOrderId: orderId });
+        model = "Purchaser";
+      }
+      if (doc) rec = await adoptLegacyOrder({ doc, model }, orderId);
     }
-
-    if (!doc) {
+    if (!rec) {
       console.warn("[webhook] order not found:", orderId);
       return res.json({ success: true });
     }
 
-    if (paymentId && doc.razorpayPaymentId !== paymentId) {
-      const planKey = doc.pendingPlanKey || notePlanKey;
-      if (!planKey || !isValidPlanKey(planKey)) {
-        console.warn("[webhook] no plan for order:", orderId);
-        return res.json({ success: true });
-      }
-      applySubscription(doc, planKey);
-      doc.razorpayPaymentId = paymentId;
-      await doc.save();
-      logEvent(doc._id, model, "payment_verified_webhook", {
-        orderId,
-        paymentId,
-        planKey: doc.subscriptionPlan,
-      });
+    if (event.event === "payment.failed") {
+      // Never touches the subscription; a later successful attempt on the same
+      // order can still activate it.
+      await Payment.updateOne(
+        { razorpayOrderId: orderId, activated: false },
+        {
+          $set: {
+            status: "failed",
+            failureReason: String(payEntity?.error_description || payEntity?.error_code || "payment_failed").slice(0, 200),
+            method: payEntity?.method,
+          },
+        },
+      );
+      logEvent(rec.userId, rec.userModel, "payment_failed", { orderId, paymentId, via: "webhook" });
+      return res.json({ success: true });
     }
 
-    return res.json({ success: true });
+    if (!paymentId) {
+      // order.paid without an embedded payment: ask Razorpay.
+      try {
+        const list = await getRazorpay().orders.fetchPayments(orderId);
+        const good = ((list && list.items) || []).find((p) => p.status === "captured");
+        paymentId = good && good.id;
+      } catch (err) {
+        console.error("[webhook] provider lookup failed:", safeMsg(err));
+        return res.status(500).json({ success: false });
+      }
+      if (!paymentId) return res.json({ success: true });
+    }
+
+    const r = await settlePayment({ orderId, paymentId, account: null, via: "webhook" });
+    if (r.ok) {
+      if (!r.duplicate) {
+        logEvent(rec.userId, rec.userModel, "payment_verified_webhook", { orderId, paymentId, planKey: rec.planKey });
+      }
+      return res.json({ success: true });
+    }
+    if (r.code === "provider_unavailable") return res.status(500).json({ success: false }); // Razorpay retries
+    if (r.retryable) return res.json({ success: true }); // authorized: captured event follows
+    console.warn("[webhook] rejected:", r.code, orderId);
+    return res.status(422).json({ success: false, message: "Event rejected" });
   } catch (err) {
-    console.error("[payment] webhook error:", err.message, err);
+    console.error("[payment] webhook error:", safeMsg(err));
     return res.status(500).json({ success: false });
   }
 };

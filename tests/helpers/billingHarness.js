@@ -231,6 +231,7 @@ function installFakeDb() {
   const Purchaser = require("../../models/Purchaser");
   User.findOne = async () => null;
   Purchaser.findOne = async () => null;
+  require("../../models/Payment").findOne = async () => null;
   // Admin login token -> admin account (used by the admin-only routes).
   User.findById = (id) => ({
     select: async () => (String(id) === ADMIN_ID ? { toObject: () => ({ _id: id, role: "admin" }) } : null),

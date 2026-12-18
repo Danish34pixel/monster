@@ -48,6 +48,7 @@ before(async () => {
   User.findOne = none;
   Purchaser.findOne = none;
   Stockist.findOne = none;
+  require("../models/Payment").findOne = none; // no Payment record for unrelated orders
 
   fixedServer = await listen(buildApp(true));
   fixedBase = `http://127.0.0.1:${fixedServer.address().port}`;

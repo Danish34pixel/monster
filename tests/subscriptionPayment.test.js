@@ -23,13 +23,15 @@ const stub = (rel, exports) => {
 };
 stub("models/User.js", makeModel("User"));
 stub("models/Purchaser.js", makeModel("Purchaser"));
+const fakes = require("./helpers/paymentFakes");
+const PaymentModel = fakes.makePaymentModel();
+stub("models/Payment.js", PaymentModel);
 stub("utils/eventLog.js", { logEvent() {} });
 stub("controllers/stockistPaymentController.js", { handleWebhookEvent: async () => ({ handled: false }) });
-let orderSeq = 0;
 require.cache[require.resolve("razorpay")] = {
-  id: "razorpay", filename: "razorpay", loaded: true,
-  exports: class { constructor() { this.orders = { create: async (o) => ({ id: `order_${++orderSeq}`, ...o }) }; } },
+  id: "razorpay", filename: "razorpay", loaded: true, exports: fakes.FakeRazorpay,
 };
+const { rz } = fakes;
 const ctl = require("../controllers/paymentController");
 
 const res = () => {
@@ -55,6 +57,10 @@ const order = async (doc, role, planKey) => {
 };
 const verify = async (doc, role, body) => {
   const r = res();
+  {
+    const rec = PaymentModel.rows.find((x) => x.razorpayOrderId === body.razorpay_order_id);
+    if (rec) rz.set(body.razorpay_payment_id, { order_id: rec.razorpayOrderId, amount: rec.amount });
+  }
   await ctl.verify({ body, user: { _id: doc._id, role } }, r);
   return r;
 };
@@ -84,7 +90,7 @@ for (const [role, model] of [["medical_owner", "User"], ["purchaser", "Purchaser
       razorpay_order_id: o.body.orderId, razorpay_payment_id: "pay_1",
       razorpay_signature: sign(o.body.orderId, "pay_1"),
     });
-    assert.equal(v.code, 200);
+    assert.equal(v.code, 200, JSON.stringify(v.body));
     assert.equal(d.accountStatus, "active");
     assert.equal(d.paymentStatus, "paid");
     assert.equal(d.paymentRequired, false);
@@ -131,6 +137,7 @@ for (const [role, model] of [["medical_owner", "User"], ["purchaser", "Purchaser
 test("webhook activates once and ignores a repeat delivery", async () => {
   const d = account("User");
   const o = await order(d, "medical_owner", "monthly");
+  rz.set("pay_w", { order_id: o.body.orderId, amount: 30000 });
   const raw = JSON.stringify({ event: "payment.captured", payload: { payment: { entity: { id: "pay_w", order_id: o.body.orderId } } } });
   const hook = async () => {
     const r = res();
