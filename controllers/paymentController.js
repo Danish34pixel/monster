@@ -28,14 +28,20 @@ async function resolveAccount(userId, role) {
 function applySubscription(doc, planKey) {
   const plan = getPlan(planKey);
   const now = new Date();
+  // Renewal while still active extends from the current end date.
+  const currentEnd = doc.subscriptionEndDate ? new Date(doc.subscriptionEndDate) : null;
+  const base = currentEnd && currentEnd > now ? currentEnd : now;
   doc.subscriptionPlan = planKey;
   doc.subscriptionStartDate = now;
-  doc.subscriptionEndDate = new Date(now.getTime() + plan.durationInDays * 86400000);
+  doc.subscriptionEndDate = new Date(base.getTime() + plan.durationInDays * 86400000);
   doc.planAmount = plan.amount;
   doc.paidAt = now;
   doc.pendingPlanKey = undefined;
   doc.paymentStatus = "paid";
-  doc.accountStatus = "pending_admin_verification";
+  // Payment is what grants access; no separate admin approval step.
+  doc.accountStatus = "active";
+  doc.paymentRequired = false;
+  doc.isTrialActive = false;
 }
 
 // POST /api/payment/create-order
@@ -46,7 +52,7 @@ exports.createOrder = async (req, res) => {
     if (!planKey || !isValidPlanKey(planKey)) {
       return res.status(400).json({
         success: false,
-        message: `Invalid plan. Choose: monthly, quarterly, or yearly`,
+        message: `Invalid plan. Choose: monthly, quarterly, or half_yearly`,
       });
     }
 
@@ -139,17 +145,19 @@ exports.verify = async (req, res) => {
     if (!resolved) return res.status(404).json({ success: false, message: "Account not found" });
     const { doc } = resolved;
 
-    // Idempotent — skip if already processed by webhook
-    if (doc.paymentStatus !== "paid") {
-      const planKey = doc.pendingPlanKey || (resolved.doc.razorpayOrderId === razorpay_order_id ? null : null);
-      if (planKey) {
-        applySubscription(doc, planKey);
-      } else {
-        doc.paymentStatus = "paid";
-        doc.accountStatus = "pending_admin_verification";
+    // The order must be the one we created for this account.
+    if (doc.razorpayOrderId !== razorpay_order_id) {
+      return res.status(400).json({ success: false, message: "Order does not belong to this account" });
+    }
+
+    // Idempotent per payment id (webhook may have processed it already).
+    if (doc.razorpayPaymentId !== razorpay_payment_id) {
+      const planKey = doc.pendingPlanKey;
+      if (!planKey || !isValidPlanKey(planKey)) {
+        return res.status(409).json({ success: false, message: "No pending plan for this order" });
       }
+      applySubscription(doc, planKey);
       doc.razorpayPaymentId = razorpay_payment_id;
-      doc.razorpayOrderId = razorpay_order_id;
       await doc.save();
     }
 
@@ -161,7 +169,8 @@ exports.verify = async (req, res) => {
 
     return res.json({
       success: true,
-      message: "Payment verified. Awaiting admin approval.",
+      message: "Payment verified. Your account is active.",
+      accountStatus: doc.accountStatus,
       subscriptionPlan: doc.subscriptionPlan,
       subscriptionEndDate: doc.subscriptionEndDate,
     });
@@ -233,15 +242,14 @@ exports.webhook = async (req, res) => {
       return res.json({ success: true });
     }
 
-    if (doc.paymentStatus !== "paid") {
+    if (paymentId && doc.razorpayPaymentId !== paymentId) {
       const planKey = doc.pendingPlanKey || notePlanKey;
-      if (planKey && isValidPlanKey(planKey)) {
-        applySubscription(doc, planKey);
-      } else {
-        doc.paymentStatus = "paid";
-        doc.accountStatus = "pending_admin_verification";
+      if (!planKey || !isValidPlanKey(planKey)) {
+        console.warn("[webhook] no plan for order:", orderId);
+        return res.json({ success: true });
       }
-      if (paymentId) doc.razorpayPaymentId = paymentId;
+      applySubscription(doc, planKey);
+      doc.razorpayPaymentId = paymentId;
       await doc.save();
       logEvent(doc._id, model, "payment_verified_webhook", {
         orderId,

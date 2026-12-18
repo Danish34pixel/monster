@@ -209,9 +209,7 @@ router.post(
 
       const hashedPassword = await bcrypt.hash(payload.password, 12);
 
-      const trialStartDate = new Date();
-      const trialEndDate = computeTrialEndDate(trialStartDate);
-
+      // No free trial: the account stays locked until a plan is paid for.
       const user = await User.create({
         medicalName: payload.medicalName,
         ownerName: payload.ownerName,
@@ -222,31 +220,28 @@ router.post(
         drugLicenseImage: drugLicenseImageUrl,
         password: hashedPassword,
         role: "medical_owner",
-        accountStatus: "active",
+        accountStatus: "pending_payment",
         paymentStatus: "unpaid",
-        trialStartDate,
-        trialEndDate,
-        isTrialActive: true,
-        paymentRequired: false,
+        isTrialActive: false,
+        paymentRequired: true,
       });
 
       logEvent(user._id, "User", "signup_submitted", {
         email,
         role: "medical_owner",
-        trialStartDate,
-        trialEndDate,
+        paymentRequired: true,
       });
 
       const tokenPayload = buildTokenPayload(user, "medical_owner");
       return res.status(201).json({
         success: true,
-        message: `Medical store registered successfully. Your 90-day free trial is active until ${trialEndDate.toISOString().slice(0, 10)}.`,
+        message: "Registered. Please choose a plan and pay to activate your account.",
         user: sanitizeUser(user, "medical_owner"),
         accessToken: issueAccessToken(tokenPayload),
         refreshToken: issueRefreshToken(tokenPayload),
-        trialActive: true,
-        trialEndDate,
-        paymentRequired: false,
+        accountStatus: "pending_payment",
+        trialActive: false,
+        paymentRequired: true,
       });
     } catch (error) {
       console.error("Signup error:", error && error.stack ? error.stack : error);
@@ -466,7 +461,7 @@ router.post(
         const acctStatus = user.accountStatus;
         if (acctStatus && acctStatus !== "active") {
           const messages = {
-            pending_payment: "Your account is not active yet. Please contact support for help with your access.",
+            pending_payment: "Payment required. Please choose a plan and pay to activate your account.",
             pending_admin_verification: "Your account is awaiting admin verification.",
             rejected: "Your account has been rejected. Please contact support.",
           };
@@ -825,9 +820,7 @@ router.post(
 
       const hashedPassword = await bcrypt.hash(payload.password, 12);
 
-      const trialStartDate = new Date();
-      const trialEndDate = computeTrialEndDate(trialStartDate);
-
+      // No free trial: the account stays locked until a plan is paid for.
       const purchaser = await Purchaser.create({
         fullName: payload.fullName,
         email,
@@ -838,35 +831,32 @@ router.post(
         photo: photoUpload.url,
         approved: true,
         verified: true,
-        accountStatus: "active",
+        accountStatus: "pending_payment",
         paymentStatus: "unpaid",
-        trialStartDate,
-        trialEndDate,
-        isTrialActive: true,
-        paymentRequired: false,
+        isTrialActive: false,
+        paymentRequired: true,
       });
 
       logEvent(purchaser._id, "Purchaser", "signup_submitted", {
         email,
         role: "purchaser",
-        trialStartDate,
-        trialEndDate,
+        paymentRequired: true,
       });
 
       const tokenPayload = buildTokenPayload(purchaser, "purchaser");
 
       return res.status(201).json({
         success: true,
-        message: `Purchaser signup successful! Your 90-day free trial is active until ${trialEndDate.toISOString().slice(0, 10)}.`,
+        message: "Registered. Please choose a plan and pay to activate your account.",
         accessToken: issueAccessToken(tokenPayload),
         refreshToken: issueRefreshToken(tokenPayload),
-        trialActive: true,
-        trialEndDate,
-        paymentRequired: false,
+        accountStatus: "pending_payment",
+        trialActive: false,
+        paymentRequired: true,
         purchaser: {
           _id: purchaser._id,
           fullName: purchaser.fullName,
-          accountStatus: "active",
+          accountStatus: "pending_payment",
         },
       });
     } catch (error) {

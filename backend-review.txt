@@ -1,0 +1,300 @@
+diff --git a/controllers/paymentController.js b/controllers/paymentController.js
+index c750631..a27b216 100644
+--- a/controllers/paymentController.js
++++ b/controllers/paymentController.js
+@@ -193,6 +193,18 @@ exports.webhook = async (req, res) => {
+     }
+ 
+     const event = JSON.parse(body);
++
++    // Stockist registration / maintenance (subscription) events
++    const stockistResult = await require("./stockistPaymentController").handleWebhookEvent(event);
++    if (stockistResult && stockistResult.handled) {
++      if (stockistResult.ok !== false) return res.json({ success: true });
++      // Validation failed: do NOT acknowledge, so the event is not treated as processed.
++      return res.status(stockistResult.status || 422).json({
++        success: false,
++        message: stockistResult.message || "Event rejected",
++      });
++    }
++
+     if (!["payment.captured", "order.paid"].includes(event.event)) {
+       return res.json({ success: true });
+     }
+diff --git a/controllers/stockistController.js b/controllers/stockistController.js
+index a79561b..b24268c 100644
+--- a/controllers/stockistController.js
++++ b/controllers/stockistController.js
+@@ -3,6 +3,8 @@ const bcrypt = require("bcryptjs");
+ const Stockist = require("../models/Stockist");
+ const User = require("../models/User");
+ const { uploadToCloudinary } = require("../config/cloudinary");
++const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
++const { addOneMonth } = require("../config/stockistBilling");
+ const {
+   issueAccessToken,
+   issueRefreshToken,
+@@ -333,11 +335,44 @@ exports.registerStockist = async (req, res) => {
+     payload.approved = false;
+     payload.declined = false;
+ 
++    // New signups pay Rs.100 registration up-front (before admin approval) and
++    // Rs.100/month maintenance starting one month after registration.
++    // Admin-created accounts are identified ONLY by the verified bearer token
++    // (optionalAuthenticate on this route resolves it to a real admin
++    // account). No request field can grant the exemption.
++    const createdByAdmin = !!(req.user && req.user.role === "admin");
++
++    payload.maintenanceRequired = true;
++    if (createdByAdmin) {
++      // Onboarding fee waived; monthly maintenance (and the grace/blocking
++      // rules) still apply, starting one month after creation.
++      const now = new Date();
++      payload.registrationFeeStatus = "paid";
++      payload.registrationFeeWaived = true;
++      payload.registrationPaidAt = now;
++      payload.maintenanceNextDueDate = addOneMonth(now);
++    } else {
++      payload.registrationFeeStatus = "unpaid";
++    }
++
+     const stockist = await Stockist.create(payload);
+ 
++    if (createdByAdmin) {
++      return res.status(201).json({
++        success: true,
++        message: "Registration received. Your account is pending admin approval.",
++        paymentRequired: false,
++        data: sanitizeStockist(stockist),
++      });
++    }
++
+     return res.status(201).json({
+       success: true,
+-      message: "Registration received. Your account is pending admin approval.",
++      message:
++        "Registration received. Pay the registration fee to submit it for admin approval.",
++      paymentRequired: true,
++      // Payment-only token (not a login token) so the client can start checkout.
++      paymentToken: issueStockistPaymentToken(stockist),
+       data: sanitizeStockist(stockist),
+     });
+   } catch (err) {
+@@ -453,6 +488,13 @@ exports.approveStockist = async (req, res) => {
+         .json({ success: false, message: "Stockist not found" });
+     }
+ 
++    if (stockist.registrationFeeStatus !== "paid") {
++      return res.status(400).json({
++        success: false,
++        message: "Registration fee has not been paid by this stockist yet",
++      });
++    }
++
+     stockist.approved = true;
+     stockist.declined = false;
+     stockist.status = "approved";
+diff --git a/middleware/auth.js b/middleware/auth.js
+index 8d74c25..26963ed 100644
+--- a/middleware/auth.js
++++ b/middleware/auth.js
+@@ -4,6 +4,7 @@ const Purchaser = require("../models/Purchaser");
+ const Staff = require("../models/Staff");
+ const { verifyAccessToken } = require("../utils/tokenService");
+ const { checkTrialStatus } = require("../utils/trialStatus");
++const { getBillingState } = require("../config/stockistBilling");
+ 
+ async function resolveUserFromToken(decoded) {
+   const { userId, role } = decoded;
+@@ -76,6 +77,16 @@ const authenticate = async (req, res, next) => {
+       });
+     }
+ 
++    // Stockists whose monthly maintenance is overdue beyond the grace period
++    // lose API access until they pay (legacy stockists are never affected).
++    if (user.role === "stockist" && getBillingState(user).blocked) {
++      return res.status(402).json({
++        success: false,
++        accountStatus: "maintenance_overdue",
++        message: "Your monthly maintenance charge is overdue. Please pay to regain access.",
++      });
++    }
++
+     req.user = user;
+     req.auth = decoded;
+     return next();
+diff --git a/models/EventLog.js b/models/EventLog.js
+index 28006ec..9059d34 100644
+--- a/models/EventLog.js
++++ b/models/EventLog.js
+@@ -3,7 +3,7 @@ const mongoose = require("mongoose");
+ const eventLogSchema = new mongoose.Schema(
+   {
+     userId: { type: mongoose.Schema.Types.ObjectId, required: true },
+-    userModel: { type: String, enum: ["User", "Purchaser"], required: true },
++    userModel: { type: String, enum: ["User", "Purchaser", "Stockist"], required: true },
+     eventType: {
+       type: String,
+       enum: [
+@@ -17,6 +17,10 @@ const eventLogSchema = new mongoose.Schema(
+         "admin_rejected",
+         "login_success",
+         "login_blocked",
++        "stockist_registration_paid",
++        "stockist_autopay_authorized",
++        "stockist_maintenance_charged",
++        "stockist_maintenance_failed",
+       ],
+       required: true,
+     },
+diff --git a/models/Stockist.js b/models/Stockist.js
+index f107059..421d45e 100644
+--- a/models/Stockist.js
++++ b/models/Stockist.js
+@@ -51,6 +51,41 @@ const StockistSchema = new mongoose.Schema(
+     approvedBy: { type: String, trim: true },
+     companies: [{ type: mongoose.Schema.Types.ObjectId, ref: "Company" }],
+     companyNames: [{ type: String, trim: true }],
++
++    // ---- Billing (Rs.100 registration + Rs.100/month maintenance) ----
++    // Defaults describe LEGACY stockists (created before billing existed):
++    // registration "paid" and maintenance not required, so they stay free.
++    // registerStockist() explicitly sets "unpaid" / true for new signups.
++    registrationFeeStatus: {
++      type: String,
++      enum: ["unpaid", "paid"],
++      default: "paid",
++    },
++    // true when an admin created the account (onboarding fee waived)
++    registrationFeeWaived: { type: Boolean, default: false },
++    registrationOrderId: { type: String, trim: true },
++    // Every Razorpay order created for the registration fee. A payment against
++    // ANY of them is accepted, so a retry never orphans an earlier paid order.
++    registrationOrderIds: [{ type: String, trim: true }],
++    registrationPaymentId: { type: String, trim: true },
++    registrationPaidAt: { type: Date, default: null },
++    maintenanceRequired: { type: Boolean, default: false },
++    // End of the period that is paid for. Maintenance is overdue once this
++    // date has passed (plus the grace period, see config/stockistBilling.js).
++    maintenanceNextDueDate: { type: Date, default: null },
++    maintenanceSubscriptionId: { type: String, trim: true },
++    maintenanceAutopay: {
++      type: String,
++      enum: ["none", "authorized", "halted", "cancelled"],
++      default: "none",
++    },
++    // Short-lived claim held while a Razorpay subscription is being created,
++    // so concurrent requests cannot create two subscriptions.
++    maintenanceSubscriptionLockedAt: { type: Date, default: null },
++    // Recent charge payment ids already applied (webhook retry protection).
++    maintenancePaymentIds: [{ type: String, trim: true }],
++    lastMaintenancePaymentId: { type: String, trim: true },
++    lastMaintenancePaidAt: { type: Date, default: null },
+   },
+   { strict: true, timestamps: true }
+ );
+diff --git a/package.json b/package.json
+index b27ace9..346477c 100644
+--- a/package.json
++++ b/package.json
+@@ -5,6 +5,7 @@
+   "main": "server.js",
+   "scripts": {
+     "start": "node server.js",
++    "test": "node --test \"tests/**/*.test.js\"",
+     "dev": "nodemon server.js",
+     "worker": "node workers/emailWorker.js",
+     "preflight": "node scripts/preflight.js",
+diff --git a/routes/auth.js b/routes/auth.js
+index 09dcbca..a7f1163 100644
+--- a/routes/auth.js
++++ b/routes/auth.js
+@@ -5,6 +5,8 @@ const Purchaser = require("../models/Purchaser");
+ const Stockist = require("../models/Stockist");
+ const Staff = require("../models/Staff");
+ const { logEvent } = require("../utils/eventLog");
++const { getBillingState } = require("../config/stockistBilling");
++const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
+ 
+ // Roles that must pay before login is granted
+ const SUBSCRIPTION_ROLES = new Set(["medical_owner", "user", "purchaser"]);
+@@ -419,6 +421,20 @@ router.post(
+       }
+ 
+       if (account.role === "stockist") {
++        const billing = getBillingState(user);
++        if (billing.registrationDue || billing.blocked) {
++          // Payment-only token so the client can continue to checkout; this
++          // is not a login token.
++          return res.status(403).json({
++            success: false,
++            accountStatus: billing.registrationDue ? "pending_payment" : "maintenance_overdue",
++            message: billing.registrationDue
++              ? "Please pay the Rs.100 registration fee to continue."
++              : "Your monthly maintenance charge is overdue. Please pay to regain access.",
++            paymentToken: issueStockistPaymentToken(user),
++            maintenanceNextDueDate: user.maintenanceNextDueDate || null,
++          });
++        }
+         if (user.status !== "approved") {
+           return res.status(403).json({
+             success: false,
+diff --git a/routes/payment.js b/routes/payment.js
+index 2c8db85..10912c6 100644
+--- a/routes/payment.js
++++ b/routes/payment.js
+@@ -10,7 +10,12 @@ router.post(
+   "/webhook",
+   express.raw({ type: "application/json" }),
+   (req, res, next) => {
+-    req.rawBody = req.body.toString("utf8");
++    // The global express.json() parser (server.js) normally runs first and has
++    // already stored the original bytes in req.rawBody; keep them. Only fall
++    // back to the raw-parsed body when the global parser did not run.
++    if (!Buffer.isBuffer(req.rawBody) && Buffer.isBuffer(req.body)) {
++      req.rawBody = req.body.toString("utf8");
++    }
+     next();
+   },
+   webhook
+diff --git a/routes/stockist.js b/routes/stockist.js
+index 729f83a..5274f7a 100644
+--- a/routes/stockist.js
++++ b/routes/stockist.js
+@@ -22,6 +22,9 @@ router.post("/", authenticate, validateBody(stockistCreateSchema), stockistContr
+ 
+ router.post(
+   "/register",
++  // Public endpoint, but a valid admin bearer token is detected here so
++  // admin-created stockists can be exempted from the onboarding fee.
++  optionalAuthenticate,
+   upload.fields([
+     { name: "profileImage", maxCount: 1 },
+     { name: "drugLicenseImage", maxCount: 1 },
+diff --git a/server.js b/server.js
+index 8376cd4..8614986 100644
+--- a/server.js
++++ b/server.js
+@@ -289,7 +289,13 @@ console.log("Allowed CORS origins:", Array.from(allowedOrigins));
+ global.__ALLOWED_ORIGINS__ = Array.from(allowedOrigins);
+ 
+ // Middleware
+-app.use(express.json({ limit: "200mb" }));
++app.use(
++  express.json({
++    limit: "200mb",
++    // Keep the original bytes of the Razorpay webhook for signature checks.
++    verify: require("./utils/webhookRawBody").captureWebhookRawBody,
++  }),
++);
+ app.use(express.urlencoded({ extended: true, limit: "200mb" }));
+ // Express 5 Compatibility Shim
+ // Express 5 makes req.query/req.params/req.body read-only getters in some contexts.
+@@ -384,6 +390,7 @@ app.use("/api/ads", requireActiveAccount, adsRoutes);
+ // Mount announcements routes
+ app.use("/api/announcements", requireActiveAccount, announcementsRoutes);
+ app.use("/api/payment", require("./routes/payment"));
++app.use("/api/stockist-payment", require("./routes/stockistPayment"));
+ app.use("/api/admin", require("./routes/admin"));
+ 
+ // Health check endpoint

@@ -3,7 +3,19 @@ const { authenticate } = require("../middleware/auth");
 const { paymentLimiter } = require("../middleware/rateLimiters");
 const { createOrder, verify, webhook } = require("../controllers/paymentController");
 
+const { SUBSCRIPTION_PLANS } = require("../config/subscriptionPlans");
+
 const router = express.Router();
+
+// Public: plan list so the frontend never hardcodes prices
+router.get("/plans", (req, res) =>
+  res.json({
+    success: true,
+    plans: Object.entries(SUBSCRIPTION_PLANS).map(([key, p]) => ({
+      key, label: p.label, amount: p.amount, rupees: p.amount / 100, durationInDays: p.durationInDays,
+    })),
+  })
+);
 
 // Raw body needed for webhook signature verification
 router.post(

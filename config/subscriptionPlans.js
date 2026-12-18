@@ -10,10 +10,10 @@ const SUBSCRIPTION_PLANS = {
     durationInDays: 90,
     label: "3 Months",
   },
-  yearly: {
-    amount: 120000,       // ₹1200
-    durationInDays: 365,
-    label: "12 Months",
+  half_yearly: {
+    amount: 90000,        // ₹900
+    durationInDays: 180,
+    label: "6 Months",
   },
 };
 

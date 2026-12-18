@@ -120,7 +120,7 @@ const userSchema = new mongoose.Schema(
     razorpayPaymentId: { type: String, trim: true },
     planAmount: { type: Number },
     paidAt: { type: Date, default: null },
-    subscriptionPlan: { type: String, enum: ["monthly", "quarterly", "yearly", null], default: null },
+    subscriptionPlan: { type: String, enum: ["monthly", "quarterly", "half_yearly", "yearly", null], default: null },
     pendingPlanKey: { type: String, trim: true },
     subscriptionStartDate: { type: Date, default: null },
     subscriptionEndDate: { type: Date, default: null },
