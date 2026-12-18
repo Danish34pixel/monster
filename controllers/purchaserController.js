@@ -56,6 +56,11 @@ exports.createPurchaser = async (req, res) => {
       aadharImage: aadharUpload.url,
       photo: photoUpload.url,
       createdBy: req.user?._id,
+      // Only an admin can create a free purchaser; anyone else's purchaser
+      // stays locked until a plan is paid for.
+      ...(req.user?.role === "admin"
+        ? {}
+        : { accountStatus: "pending_payment", paymentStatus: "unpaid", paymentRequired: true }),
     });
 
     [aadharFile, photoFile].forEach((f) => {
@@ -89,6 +94,19 @@ exports.loginPurchaser = async (req, res) => {
     }
 
     const payload = buildTokenPayload(purchaser, "purchaser");
+
+    // Same subscription gate as /api/auth/login: unpaid or expired accounts
+    // get tokens (to pay) but a 403 so the client shows the payment screen.
+    const { evaluateAccess } = require("../middleware/auth");
+    const blocked = await evaluateAccess({ ...purchaser.toObject(), role: "purchaser" });
+    if (blocked) {
+      return res.status(403).json({
+        ...blocked.body,
+        accessToken: issueAccessToken(payload),
+        refreshToken: issueRefreshToken(payload),
+        user: safePurchaser(purchaser),
+      });
+    }
 
     return res.json({
       success: true,

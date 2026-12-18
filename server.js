@@ -368,7 +368,7 @@ app.use("/reset-password", require("./routes/resetPasswordPage"));
 // Routes
 app.use("/api/auth", authRoutes);
 // Mount purchaser routes
-app.use("/api/purchaser", purchaserRoutes);
+app.use("/api/purchaser", requireActiveAccount, purchaserRoutes);
 // Mount placeholder routes for frontend
 app.use("/api/stockist", stockistRoutes);
 app.use("/api/medicine", requireActiveAccount, medicineRoutes);
