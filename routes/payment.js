@@ -10,7 +10,12 @@ router.post(
   "/webhook",
   express.raw({ type: "application/json" }),
   (req, res, next) => {
-    req.rawBody = req.body.toString("utf8");
+    // The global express.json() parser (server.js) normally runs first and has
+    // already stored the original bytes in req.rawBody; keep them. Only fall
+    // back to the raw-parsed body when the global parser did not run.
+    if (!Buffer.isBuffer(req.rawBody) && Buffer.isBuffer(req.body)) {
+      req.rawBody = req.body.toString("utf8");
+    }
     next();
   },
   webhook

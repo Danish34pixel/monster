@@ -3,7 +3,7 @@ const mongoose = require("mongoose");
 const eventLogSchema = new mongoose.Schema(
   {
     userId: { type: mongoose.Schema.Types.ObjectId, required: true },
-    userModel: { type: String, enum: ["User", "Purchaser"], required: true },
+    userModel: { type: String, enum: ["User", "Purchaser", "Stockist"], required: true },
     eventType: {
       type: String,
       enum: [
@@ -17,6 +17,17 @@ const eventLogSchema = new mongoose.Schema(
         "admin_rejected",
         "login_success",
         "login_blocked",
+        "stockist_registration_paid",
+        "stockist_autopay_authorized",
+        "stockist_maintenance_charged",
+        "stockist_maintenance_failed",
+        "stockist_stale_subscription_event",
+        "stockist_autopay_paused",
+        "stockist_autopay_resumed",
+        "stockist_refund_requested",
+        "stockist_refund_processed",
+        "stockist_refund_failed",
+        "stockist_refund_not_eligible",
       ],
       required: true,
     },

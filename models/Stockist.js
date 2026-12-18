@@ -51,6 +51,44 @@ const StockistSchema = new mongoose.Schema(
     approvedBy: { type: String, trim: true },
     companies: [{ type: mongoose.Schema.Types.ObjectId, ref: "Company" }],
     companyNames: [{ type: String, trim: true }],
+
+    // ---- Billing (Rs.100 registration + Rs.100/month maintenance) ----
+    // Defaults describe LEGACY stockists (created before billing existed):
+    // registration "paid" and maintenance not required, so they stay free.
+    // registerStockist() explicitly sets "unpaid" / true for new signups.
+    registrationFeeStatus: {
+      type: String,
+      enum: ["unpaid", "paid"],
+      default: "paid",
+    },
+    // true when an admin created the account (onboarding fee waived)
+    registrationFeeWaived: { type: Boolean, default: false },
+    registrationOrderId: { type: String, trim: true },
+    // Every Razorpay order created for the registration fee. A payment against
+    // ANY of them is accepted, so a retry never orphans an earlier paid order.
+    registrationOrderIds: [{ type: String, trim: true }],
+    registrationPaymentId: { type: String, trim: true },
+    registrationPaidAt: { type: Date, default: null },
+    maintenanceRequired: { type: Boolean, default: false },
+    // End of the period that is paid for. Maintenance is overdue once this
+    // date has passed (plus the grace period, see config/stockistBilling.js).
+    maintenanceNextDueDate: { type: Date, default: null },
+    maintenanceSubscriptionId: { type: String, trim: true },
+    // Every subscription ever created for this stockist (current + replaced),
+    // so webhooks from a replaced subscription can be recognised as stale.
+    maintenanceSubscriptionIds: [{ type: String, trim: true }],
+    maintenanceAutopay: {
+      type: String,
+      enum: ["none", "authorized", "pending", "paused", "halted", "cancelled"],
+      default: "none",
+    },
+    // Short-lived claim held while a Razorpay subscription is being created,
+    // so concurrent requests cannot create two subscriptions.
+    maintenanceSubscriptionLockedAt: { type: Date, default: null },
+    // Recent charge payment ids already applied (webhook retry protection).
+    maintenancePaymentIds: [{ type: String, trim: true }],
+    lastMaintenancePaymentId: { type: String, trim: true },
+    lastMaintenancePaidAt: { type: Date, default: null },
   },
   { strict: true, timestamps: true }
 );

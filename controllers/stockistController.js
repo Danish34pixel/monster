@@ -3,6 +3,8 @@ const bcrypt = require("bcryptjs");
 const Stockist = require("../models/Stockist");
 const User = require("../models/User");
 const { uploadToCloudinary } = require("../config/cloudinary");
+const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
+const { addOneMonth } = require("../config/stockistBilling");
 const {
   issueAccessToken,
   issueRefreshToken,
@@ -333,11 +335,44 @@ exports.registerStockist = async (req, res) => {
     payload.approved = false;
     payload.declined = false;
 
+    // New signups pay Rs.100 registration up-front (before admin approval) and
+    // Rs.100/month maintenance starting one month after registration.
+    // Admin-created accounts are identified ONLY by the verified bearer token
+    // (optionalAuthenticate on this route resolves it to a real admin
+    // account). No request field can grant the exemption.
+    const createdByAdmin = !!(req.user && req.user.role === "admin");
+
+    payload.maintenanceRequired = true;
+    if (createdByAdmin) {
+      // Onboarding fee waived; monthly maintenance (and the grace/blocking
+      // rules) still apply, starting one month after creation.
+      const now = new Date();
+      payload.registrationFeeStatus = "paid";
+      payload.registrationFeeWaived = true;
+      payload.registrationPaidAt = now;
+      payload.maintenanceNextDueDate = addOneMonth(now);
+    } else {
+      payload.registrationFeeStatus = "unpaid";
+    }
+
     const stockist = await Stockist.create(payload);
+
+    if (createdByAdmin) {
+      return res.status(201).json({
+        success: true,
+        message: "Registration received. Your account is pending admin approval.",
+        paymentRequired: false,
+        data: sanitizeStockist(stockist),
+      });
+    }
 
     return res.status(201).json({
       success: true,
-      message: "Registration received. Your account is pending admin approval.",
+      message:
+        "Registration received. Pay the registration fee to submit it for admin approval.",
+      paymentRequired: true,
+      // Payment-only token (not a login token) so the client can start checkout.
+      paymentToken: issueStockistPaymentToken(stockist),
       data: sanitizeStockist(stockist),
     });
   } catch (err) {
@@ -451,6 +486,13 @@ exports.approveStockist = async (req, res) => {
       return res
         .status(404)
         .json({ success: false, message: "Stockist not found" });
+    }
+
+    if (stockist.registrationFeeStatus !== "paid") {
+      return res.status(400).json({
+        success: false,
+        message: "Registration fee has not been paid by this stockist yet",
+      });
     }
 
     stockist.approved = true;

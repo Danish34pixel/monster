@@ -22,6 +22,9 @@ router.post("/", authenticate, validateBody(stockistCreateSchema), stockistContr
 
 router.post(
   "/register",
+  // Public endpoint, but a valid admin bearer token is detected here so
+  // admin-created stockists can be exempted from the onboarding fee.
+  optionalAuthenticate,
   upload.fields([
     { name: "profileImage", maxCount: 1 },
     { name: "drugLicenseImage", maxCount: 1 },

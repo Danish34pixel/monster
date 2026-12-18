@@ -4,6 +4,7 @@ const Purchaser = require("../models/Purchaser");
 const Staff = require("../models/Staff");
 const { verifyAccessToken } = require("../utils/tokenService");
 const { checkTrialStatus } = require("../utils/trialStatus");
+const { getBillingState } = require("../config/stockistBilling");
 
 async function resolveUserFromToken(decoded) {
   const { userId, role } = decoded;
@@ -73,6 +74,16 @@ const authenticate = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: "Token is valid but user no longer exists.",
+      });
+    }
+
+    // Stockists whose monthly maintenance is overdue beyond the grace period
+    // lose API access until they pay (legacy stockists are never affected).
+    if (user.role === "stockist" && getBillingState(user).blocked) {
+      return res.status(402).json({
+        success: false,
+        accountStatus: "maintenance_overdue",
+        message: "Your monthly maintenance charge is overdue. Please pay to regain access.",
       });
     }
 

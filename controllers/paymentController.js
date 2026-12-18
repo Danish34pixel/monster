@@ -193,6 +193,20 @@ exports.webhook = async (req, res) => {
     }
 
     const event = JSON.parse(body);
+
+    // Stockist registration / maintenance (subscription) events
+    const stockistResult = await require("./stockistPaymentController").handleWebhookEvent(event);
+    if (stockistResult && stockistResult.handled) {
+      if (stockistResult.ok !== false) {
+        return res.json({ success: true, ...(stockistResult.stale ? { ignored: "stale_subscription" } : {}) });
+      }
+      // Validation failed: do NOT acknowledge, so the event is not treated as processed.
+      return res.status(stockistResult.status || 422).json({
+        success: false,
+        message: stockistResult.message || "Event rejected",
+      });
+    }
+
     if (!["payment.captured", "order.paid"].includes(event.event)) {
       return res.json({ success: true });
     }

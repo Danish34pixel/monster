@@ -289,7 +289,13 @@ console.log("Allowed CORS origins:", Array.from(allowedOrigins));
 global.__ALLOWED_ORIGINS__ = Array.from(allowedOrigins);
 
 // Middleware
-app.use(express.json({ limit: "200mb" }));
+app.use(
+  express.json({
+    limit: "200mb",
+    // Keep the original bytes of the Razorpay webhook for signature checks.
+    verify: require("./utils/webhookRawBody").captureWebhookRawBody,
+  }),
+);
 app.use(express.urlencoded({ extended: true, limit: "200mb" }));
 // Express 5 Compatibility Shim
 // Express 5 makes req.query/req.params/req.body read-only getters in some contexts.
@@ -384,6 +390,7 @@ app.use("/api/ads", requireActiveAccount, adsRoutes);
 // Mount announcements routes
 app.use("/api/announcements", requireActiveAccount, announcementsRoutes);
 app.use("/api/payment", require("./routes/payment"));
+app.use("/api/stockist-payment", require("./routes/stockistPayment"));
 app.use("/api/admin", require("./routes/admin"));
 
 // Health check endpoint

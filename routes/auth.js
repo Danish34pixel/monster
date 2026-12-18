@@ -5,6 +5,8 @@ const Purchaser = require("../models/Purchaser");
 const Stockist = require("../models/Stockist");
 const Staff = require("../models/Staff");
 const { logEvent } = require("../utils/eventLog");
+const { getBillingState } = require("../config/stockistBilling");
+const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
 
 // Roles that must pay before login is granted
 const SUBSCRIPTION_ROLES = new Set(["medical_owner", "user", "purchaser"]);
@@ -419,6 +421,20 @@ router.post(
       }
 
       if (account.role === "stockist") {
+        const billing = getBillingState(user);
+        if (billing.registrationDue || billing.blocked) {
+          // Payment-only token so the client can continue to checkout; this
+          // is not a login token.
+          return res.status(403).json({
+            success: false,
+            accountStatus: billing.registrationDue ? "pending_payment" : "maintenance_overdue",
+            message: billing.registrationDue
+              ? "Please pay the Rs.100 registration fee to continue."
+              : "Your monthly maintenance charge is overdue. Please pay to regain access.",
+            paymentToken: issueStockistPaymentToken(user),
+            maintenanceNextDueDate: user.maintenanceNextDueDate || null,
+          });
+        }
         if (user.status !== "approved") {
           return res.status(403).json({
             success: false,
