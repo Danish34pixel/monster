@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const Company = require("../models/Company");
 const Stockist = require("../models/Stockist");
+const Medicine = require("../models/Medicine");
 
 exports.getCompanies = async (req, res) => {
   try {
@@ -30,6 +31,41 @@ exports.getCompanies = async (req, res) => {
     return res
       .status(500)
       .json({ success: false, message: "Failed to fetch companies" });
+  }
+};
+
+// GET /api/company/mine - companies of the logged-in stockist (or their staff's
+// stockist) with the number of that stockist's medicines per company.
+exports.getMyCompanies = async (req, res) => {
+  try {
+    const role = req.user && req.user.role;
+    const sid = role === "stockist" ? req.user._id : role === "staff" ? req.user.stockist : null;
+    if (!sid) return res.status(403).json({ success: false, message: "Stockist access required." });
+    const q = String(req.query.q || "").trim().slice(0, 60);
+    const own = await Stockist.findById(sid).select("companies").lean();
+    const or = [{ stockists: sid }];
+    if (own && own.companies && own.companies.length) or.push({ _id: { $in: own.companies } });
+    const filter = { $or: or, active: { $ne: false } };
+    if (q) filter.name = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const companies = await Company.find(filter).select("name description").sort({ name: 1 }).limit(500).lean();
+    const counts = await Medicine.aggregate([
+      {
+        $match: {
+          stockists: new mongoose.Types.ObjectId(String(sid)),
+          company: { $in: companies.map((c) => c._id) },
+          active: { $ne: false },
+        },
+      },
+      { $group: { _id: "$company", n: { $sum: 1 } } },
+    ]);
+    const byId = new Map(counts.map((c) => [String(c._id), c.n]));
+    return res.json({
+      success: true,
+      count: companies.length,
+      data: companies.map((c) => ({ ...c, medicineCount: byId.get(String(c._id)) || 0 })),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Failed to fetch companies" });
   }
 };
 

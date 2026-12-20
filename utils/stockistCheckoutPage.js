@@ -76,9 +76,21 @@ function renderStockistCheckoutPage(nonce) {
     });
   }
 
+  // Everything is paid and auto-pay is on: send the stockist to the login page
+  // of the site this page is served from (production: the frontend domain).
+  function loginUrl() {
+    var h = location.hostname;
+    var local = h === "localhost" || h.indexOf("127.") === 0;
+    return (local ? "http://localhost:5173" : location.origin) + "/stockist-login";
+  }
+
+  var redirecting = false;
   function finish(s) {
+    if (redirecting) return;
+    redirecting = true;
     go.style.display = "none";
-    say(s && s.status === "approved" ? "All set. You can return to the app and log in." : "Payment received. Your account is now pending admin approval. You can close this page and return to the app.", "ok");
+    say((s && s.status === "approved" ? "All set." : "Payment received. Your account is pending admin approval.") + " Redirecting to login\u2026", "ok");
+    setTimeout(function () { location.href = loginUrl(); }, 2000);
   }
 
   function render() {
@@ -113,7 +125,14 @@ function renderStockistCheckoutPage(nonce) {
         go.disabled = true;
         var p = needReg ? payRegistration(s).then(function () { return setupAutopay(); }) : setupAutopay();
         p.then(function (r) {
-          if (r && r.alreadyAuthorized) { go.style.display = "none"; say("Auto-pay is already enabled. Your maintenance charge is processed automatically; if one is pending, access resumes shortly after it succeeds.", "ok"); return; }
+          if (r && r.alreadyAuthorized) {
+            // Only leave this page when the backend confirms the account is in good standing.
+            return call("GET", "/status").then(function (st) {
+              var d = st.data;
+              if (d.registrationFeeStatus === "paid" && (!d.maintenanceRequired || (d.maintenanceAutopay === "authorized" && !d.blocked && !d.inGrace))) { finish(d); return; }
+              go.style.display = "none"; say("Auto-pay is already enabled. Your maintenance charge is processed automatically; if one is pending, access resumes shortly after it succeeds.", "ok");
+            });
+          }
           render();
         }).catch(function (e) { say(e.message, "err"); go.disabled = false; });
       };

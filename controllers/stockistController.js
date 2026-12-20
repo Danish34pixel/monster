@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 const Stockist = require("../models/Stockist");
+const Medicine = require("../models/Medicine");
 const User = require("../models/User");
 const { uploadToCloudinary } = require("../config/cloudinary");
 const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
@@ -184,7 +185,19 @@ exports.searchByMedicine = async (req, res) => {
       )
       .lean();
 
+    // Bulk-imported inventory lives on Medicine.stockists (not on the stockist
+    // document), so include stockists linked that way too.
+    const linkedDocs = await Medicine.find({ name: rawName })
+      .collation({ locale: "en", strength: 2 })
+      .select("stockists")
+      .limit(500)
+      .lean();
+    const linkedStockistIds = new Set(
+      linkedDocs.flatMap((m) => (m.stockists || []).map(String)),
+    );
+
     const exactMatches = approvedStockists.filter((stockist) => {
+      if (linkedStockistIds.has(String(stockist._id))) return true;
       const medNames = extractStockistMedicineNames(stockist);
       return medNames.some((name) => normalizeMedicineKey(name) === queryKey);
     });
@@ -315,28 +328,22 @@ exports.registerStockist = async (req, res) => {
       });
     }
 
-    await ensureUnique(payload.email, payload.phone);
+    // Run the independent slow steps concurrently: uniqueness check, password
+    // hashing, and the Cloudinary uploads. ensureUnique rejects first on
+    // duplicates, so no account is created in that case.
+    const profileFile = req.files && req.files.profileImage && req.files.profileImage[0];
+    const licenseFile = req.files && req.files.drugLicenseImage && req.files.drugLicenseImage[0];
 
-    if (req.body.password) {
-      payload.password = await bcrypt.hash(String(req.body.password), 12);
-    }
+    const [, hashedPassword, profileUpload, licenseUpload] = await Promise.all([
+      ensureUnique(payload.email, payload.phone),
+      req.body.password ? bcrypt.hash(String(req.body.password), 12) : null,
+      profileFile ? uploadToCloudinary(profileFile, "stockist/profile") : null,
+      licenseFile ? uploadToCloudinary(licenseFile, "stockist/licenses") : null,
+    ]);
 
-    if (req.files) {
-      if (req.files.profileImage && req.files.profileImage[0]) {
-        const profileUpload = await uploadToCloudinary(
-          req.files.profileImage[0],
-          "stockist/profile",
-        );
-        payload.profileImageUrl = profileUpload.url;
-      }
-      if (req.files.drugLicenseImage && req.files.drugLicenseImage[0]) {
-        const licenseUpload = await uploadToCloudinary(
-          req.files.drugLicenseImage[0],
-          "stockist/licenses",
-        );
-        payload.licenseImageUrl = licenseUpload.url;
-      }
-    }
+    if (hashedPassword) payload.password = hashedPassword;
+    if (profileUpload) payload.profileImageUrl = profileUpload.url;
+    if (licenseUpload) payload.licenseImageUrl = licenseUpload.url;
 
     // Self-registration must be verified by an admin before the stockist can
     // log in (login rejects any status other than "approved"). No tokens are

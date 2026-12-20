@@ -6,6 +6,8 @@ const { validateBody } = require("../middleware/validate");
 const { companyCreateSchema } = require("../validation/schemas");
 
 router.get("/", companyController.getCompanies);
+router.get("/mine", authenticate, companyController.getMyCompanies);
+router.get("/mine", authenticate, companyController.getMyCompanies);
 router.post("/", authenticate, (req, res, next) => {
   // Allow all primary roles to create companies to avoid blocking legitimate users
   const allowedRoles = ["admin", "stockist", "purchaser", "user"];

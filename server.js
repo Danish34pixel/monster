@@ -391,6 +391,7 @@ app.use("/api/ads", requireActiveAccount, adsRoutes);
 app.use("/api/announcements", requireActiveAccount, announcementsRoutes);
 app.use("/api/payment", require("./routes/payment"));
 app.use("/api/stockist-payment", require("./routes/stockistPayment"));
+app.use("/api/admin/medicine-import", require("./routes/medicineImport"));
 app.use("/api/admin", require("./routes/admin"));
 
 // Health check endpoint

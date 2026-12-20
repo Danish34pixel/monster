@@ -34,6 +34,83 @@ exports.getMedicines = async (req, res) => {
   }
 };
 
+const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const isObjectId = (v) => /^[a-f\d]{24}$/i.test(String(v || ""));
+
+// GET /api/medicine/scoped  - paginated, server-side search/filter listing.
+//   ?company=<id>&stockist=<id>&q=<text>&category=<text>&page=1&limit=30&facets=1
+// A logged-in stockist (or their staff) is ALWAYS limited to their own
+// inventory; asking for another stockist's inventory is a 403. Admins may pass
+// any stockist. Other roles see the same public catalogue as GET /api/medicine.
+exports.getScopedMedicines = async (req, res) => {
+  try {
+    const role = req.user && req.user.role;
+    const ownStockistId =
+      role === "stockist"
+        ? String(req.user._id)
+        : role === "staff" && req.user.stockist
+          ? String(req.user.stockist)
+          : null;
+    const requested = req.query.stockist ? String(req.query.stockist) : null;
+    if (requested && !isObjectId(requested)) {
+      return res.status(400).json({ success: false, message: "Invalid stockist" });
+    }
+    if (ownStockistId && requested && requested !== ownStockistId) {
+      return res
+        .status(403)
+        .json({ success: false, message: "You can only view your own inventory." });
+    }
+    const scopeStockist = ownStockistId || requested;
+
+    const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 30));
+    const filter = { active: { $ne: false } };
+    if (scopeStockist) filter.stockists = scopeStockist;
+    if (req.query.company) {
+      if (!isObjectId(req.query.company)) {
+        return res.status(400).json({ success: false, message: "Invalid company" });
+      }
+      filter.company = String(req.query.company);
+    }
+    const category = String(req.query.category || "").trim().slice(0, 60);
+    if (category) filter.category = new RegExp("^" + escapeRegex(category) + "$", "i");
+    const q = String(req.query.q || "").trim().slice(0, 60);
+    if (q) {
+      const rx = new RegExp(escapeRegex(q), "i");
+      filter.$or = [{ name: rx }, { genericName: rx }];
+    }
+
+    const [total, data] = await Promise.all([
+      Medicine.countDocuments(filter),
+      Medicine.find(filter)
+        .select("name genericName manufacturer price category company companyName active")
+        .sort({ name: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+    ]);
+    const out = {
+      success: true,
+      currentPage: page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+      hasMore: page * limit < total,
+      count: data.length,
+      data,
+    };
+    if (String(req.query.facets) === "1") {
+      const scope = { ...filter };
+      delete scope.$or;
+      delete scope.category;
+      out.categories = (await Medicine.distinct("category", scope)).filter(Boolean).sort();
+    }
+    return res.json(out);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Failed to fetch medicines" });
+  }
+};
+
 async function buildMedicinePayload(body = {}, currentUser = null) {
   const payload = {
     name: body.name,

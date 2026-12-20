@@ -22,4 +22,9 @@ const MedicineSchema = new mongoose.Schema(
   { strict: true, timestamps: true },
 );
 
+// Additive indexes (no field changes). Support the bulk-import lookup of one
+// company's medicines and the per-stockist/per-company paginated listing.
+MedicineSchema.index({ company: 1, name: 1 });
+MedicineSchema.index({ stockists: 1, company: 1, name: 1 });
+
 module.exports = mongoose.model("Medicine", MedicineSchema);

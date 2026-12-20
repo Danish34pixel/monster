@@ -10,6 +10,8 @@ const { validateBody } = require("../middleware/validate");
 const { medicineCreateSchema } = require("../validation/schemas");
 
 router.get("/", medicineController.getMedicines);
+router.get("/scoped", authenticate, medicineController.getScopedMedicines);
+router.get("/scoped", authenticate, medicineController.getScopedMedicines);
 router.post(
   "/",
   authenticate,
