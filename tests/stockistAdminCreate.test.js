@@ -18,7 +18,7 @@ const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Staff = require("../models/Staff");
 const { issueAccessToken } = require("../utils/tokenService");
-const { getBillingState } = require("../config/stockistBilling");
+const { getBillingState, firstMaintenanceDue } = require("../config/stockistBilling");
 
 const IDS = {
   admin: "507f1f77bcf86cd799439001",
@@ -90,8 +90,7 @@ test("admin can create a stockist; fee waived, maintenance kept, approved", asyn
   assert.equal(created.registrationFeeWaived, true);
   assert.ok(created.registrationPaidAt instanceof Date);
   assert.equal(created.maintenanceRequired, true);
-  const days = (created.maintenanceNextDueDate - Date.now()) / 86400000;
-  assert.ok(days > 27 && days < 32, `due date ~1 month out, got ${days} days`);
+  assert.ok(Math.abs(created.maintenanceNextDueDate - firstMaintenanceDue(new Date())) < 60000, "first due = max(1 month, billing start)");
   const state = getBillingState(created);
   assert.equal(state.registrationDue, false);
   assert.equal(state.blocked, false);

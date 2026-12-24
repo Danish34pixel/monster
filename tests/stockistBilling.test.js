@@ -1277,7 +1277,7 @@ test("sweeper: admin trigger works and is admin-only", async () => {
 });
 
 // ======================================================= billing-state safety
-const { getBillingState, addOneMonth } = require("../config/stockistBilling");
+const { getBillingState, addOneMonth, BILLING_START } = require("../config/stockistBilling");
 
 test("billing state: legacy stockists keep existing behaviour (never billed or blocked)", () => {
   for (const legacy of [{}, { maintenanceRequired: false }, { maintenanceRequired: false, registrationFeeStatus: "paid", maintenanceNextDueDate: new Date(0) }]) {
@@ -1298,14 +1298,16 @@ test("billing state: missing/invalid due date does not create an indefinite bypa
 
   // derived date long past => blocked (this used to be a free pass)
   const longAgo = new Date(Date.now() - 90 * DAY);
+  // billing never starts before BILLING_START, so evaluate well after it
+  const afterStart = new Date(Math.max(Date.now(), BILLING_START.getTime()) + 60 * DAY);
   for (const bad of [null, undefined, "not-a-date", new Date("invalid")]) {
-    const st = getBillingState({ ...base, registrationPaidAt: longAgo, maintenanceNextDueDate: bad });
+    const st = getBillingState({ ...base, registrationPaidAt: longAgo, maintenanceNextDueDate: bad }, afterStart);
     assert.equal(st.blocked, true, String(bad));
     assert.equal(st.dueDateDerived, true);
   }
 
   // falls back to createdAt when registrationPaidAt is missing
-  const viaCreated = getBillingState({ ...base, createdAt: longAgo });
+  const viaCreated = getBillingState({ ...base, createdAt: longAgo }, afterStart);
   assert.equal(viaCreated.blocked, true);
 
   // nothing to derive from: fail closed

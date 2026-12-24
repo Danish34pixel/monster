@@ -5,7 +5,7 @@ const Medicine = require("../models/Medicine");
 const User = require("../models/User");
 const { uploadToCloudinary } = require("../config/cloudinary");
 const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
-const { addOneMonth } = require("../config/stockistBilling");
+const { firstMaintenanceDue } = require("../config/stockistBilling");
 const {
   issueAccessToken,
   issueRefreshToken,
@@ -297,7 +297,7 @@ exports.createStockist = async (req, res) => {
     payload.registrationFeeWaived = true;
     payload.registrationPaidAt = now;
     payload.maintenanceRequired = true;
-    payload.maintenanceNextDueDate = addOneMonth(now);
+    payload.maintenanceNextDueDate = firstMaintenanceDue(now);
 
     const stockist = await Stockist.create(payload);
     return res
@@ -367,7 +367,7 @@ exports.registerStockist = async (req, res) => {
       payload.registrationFeeStatus = "paid";
       payload.registrationFeeWaived = true;
       payload.registrationPaidAt = now;
-      payload.maintenanceNextDueDate = addOneMonth(now);
+      payload.maintenanceNextDueDate = firstMaintenanceDue(now);
     } else {
       payload.registrationFeeStatus = "unpaid";
     }

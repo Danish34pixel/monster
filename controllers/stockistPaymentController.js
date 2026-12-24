@@ -7,7 +7,7 @@ const {
   REGISTRATION_FEE_PAISE,
   MAINTENANCE_FEE_PAISE,
   GRACE_DAYS,
-  addOneMonth,
+  firstMaintenanceDue,
   parseDate,
   getBillingState,
 } = require("../config/stockistBilling");
@@ -148,7 +148,7 @@ async function applyRegistrationPaid(stockistId, orderId, paymentId) {
         registrationPaymentId: paymentId,
         registrationOrderId: orderId,
         // Maintenance starts "next month".
-        maintenanceNextDueDate: addOneMonth(now),
+        maintenanceNextDueDate: firstMaintenanceDue(now),
       },
     },
     { new: true },

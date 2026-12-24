@@ -3,6 +3,8 @@ const REGISTRATION_FEE_PAISE = Number(process.env.STOCKIST_REGISTRATION_FEE_PAIS
 const MAINTENANCE_FEE_PAISE = Number(process.env.STOCKIST_MAINTENANCE_FEE_PAISE || 10000); // Rs.100 / month
 const GRACE_DAYS = Number(process.env.STOCKIST_GRACE_DAYS || 7);
 const DAY_MS = 86400000;
+// Monthly maintenance never starts before this date (1 April 2027, IST by default).
+const BILLING_START = new Date(process.env.STOCKIST_BILLING_START || "2027-04-01T00:00:00+05:30");
 
 // "Next month": same calendar day one month later (clamped to month end).
 function addOneMonth(date) {
@@ -13,6 +15,12 @@ function addOneMonth(date) {
   const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
   d.setUTCDate(Math.min(day, lastDay));
   return d;
+}
+
+// First maintenance due date: registration + 1 month, but never before BILLING_START.
+function firstMaintenanceDue(date) {
+  const d = addOneMonth(date);
+  return Number.isNaN(BILLING_START.getTime()) || d >= BILLING_START ? d : new Date(BILLING_START);
 }
 
 function parseDate(value) {
@@ -44,7 +52,7 @@ function getBillingState(stockist, now = new Date()) {
   if (!due) {
     const base = parseDate(stockist.registrationPaidAt) || parseDate(stockist.createdAt);
     if (base) {
-      due = addOneMonth(base);
+      due = firstMaintenanceDue(base);
       derived = true;
     }
   }
@@ -70,6 +78,8 @@ module.exports = {
   MAINTENANCE_FEE_PAISE,
   GRACE_DAYS,
   addOneMonth,
+  firstMaintenanceDue,
+  BILLING_START,
   parseDate,
   getBillingState,
 };
