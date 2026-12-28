@@ -82,6 +82,27 @@ const StockistSchema = new mongoose.Schema(
       enum: ["none", "authorized", "pending", "paused", "halted", "cancelled"],
       default: "none",
     },
+    // Safe replacement of a maintenance subscription (e.g. one that would charge
+    // before the billing start). The OLD subscription stays current until the NEW
+    // one is verified as authorized and correctly dated; only then are they swapped
+    // and the old one cancelled. status: pending -> cancelling_old -> completed,
+    // or pending -> failed (old subscription untouched).
+    maintenanceReplacement: {
+      status: { type: String, enum: ["none", "pending", "cancelling_old", "completed", "failed"], default: "none" },
+      subscriptionId: { type: String, trim: true },
+      previousSubscriptionId: { type: String, trim: true },
+      startedAt: { type: Date, default: null },
+      finishedAt: { type: Date, default: null },
+      failureReason: { type: String, trim: true },
+      requestedBy: { type: String, trim: true },
+    },
+    // Audit trail of every replacement step (capped to the most recent 50).
+    maintenanceReplacementLog: [
+      new mongoose.Schema(
+        { at: Date, action: String, oldSubscriptionId: String, newSubscriptionId: String, note: String, by: String },
+        { _id: false },
+      ),
+    ],
     // Short-lived claim held while a Razorpay subscription is being created,
     // so concurrent requests cannot create two subscriptions.
     maintenanceSubscriptionLockedAt: { type: Date, default: null },

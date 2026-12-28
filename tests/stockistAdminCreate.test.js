@@ -6,6 +6,7 @@
 //   - client-supplied billing fields cannot change that
 // POST /api/stockist/register is re-checked so self-registration still pays.
 // No database or network is used: models are stubbed in memory.
+process.env.STOCKIST_PAYMENTS_ENABLED = "true"; // fee rules as with payments on
 process.env.JWT_SECRET = process.env.JWT_SECRET || "t".repeat(40);
 process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "r".repeat(40);
 

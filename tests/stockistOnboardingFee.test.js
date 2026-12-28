@@ -5,6 +5,8 @@
 // No database or network is used: models are stubbed in memory.
 process.env.JWT_SECRET = process.env.JWT_SECRET || "t".repeat(40);
 process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "r".repeat(40);
+// These are the rules with payments switched on; the free mode is tested last.
+process.env.STOCKIST_PAYMENTS_ENABLED = "true";
 
 const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -132,4 +134,23 @@ test("invalid / forged tokens are treated as self-registration", async () => {
   const forged = await register({}, forgedToken);
   assert.equal(forged.json.paymentRequired, true);
   assert.equal(created.registrationFeeStatus, "unpaid");
+});
+
+test("payments switched off: self-registration is free and never blocked", async () => {
+  process.env.STOCKIST_PAYMENTS_ENABLED = "false";
+  try {
+    const { status, json } = await register();
+    assert.equal(status, 201);
+    assert.equal(json.paymentRequired, false);
+    assert.equal(json.paymentToken, undefined);
+    assert.equal(created.registrationFeeStatus, "paid");
+    assert.equal(created.registrationFeeWaived, true);
+    assert.equal(created.status, "pending", "admin approval is still needed");
+    // Includes accounts that signed up earlier and never paid.
+    const unpaid = { maintenanceRequired: true, registrationFeeStatus: "unpaid" };
+    assert.equal(getBillingState(unpaid).registrationDue, false);
+    assert.equal(getBillingState(unpaid).blocked, false);
+  } finally {
+    process.env.STOCKIST_PAYMENTS_ENABLED = "true";
+  }
 });

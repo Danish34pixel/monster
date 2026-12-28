@@ -8,6 +8,10 @@ process.env.RAZORPAY_KEY_ID = "rzp_test_dummy";
 process.env.RAZORPAY_KEY_SECRET = "dummy_key_secret_for_tests";
 process.env.RAZORPAY_WEBHOOK_SECRET = "dummy_webhook_secret_for_tests";
 process.env.RAZORPAY_STOCKIST_PLAN_ID = "plan_test";
+process.env.STOCKIST_PAYMENTS_ENABLED = "true";
+// Existing billing tests use "now"-relative dates; billing start is in the past for them.
+// Tests of the real 1 April 2027 rule set STOCKIST_BILLING_START explicitly.
+process.env.STOCKIST_BILLING_START = process.env.STOCKIST_BILLING_START || "2000-01-01T00:00:00+05:30";
 
 const crypto = require("node:crypto");
 const express = require("express");
@@ -111,7 +115,7 @@ class FakeRazorpay {
         if (rz.unavailable) throw down();
         if (rz.subCreateDelayMs) await new Promise((r) => setTimeout(r, rz.subCreateDelayMs));
         rz.counts.subsCreate++;
-        const sub = { id: `sub_${++seq}`, plan_id: body.plan_id, status: "created", notes: body.notes, start_at: body.start_at };
+        const sub = { id: `sub_${++seq}`, plan_id: body.plan_id, status: "created", notes: body.notes, start_at: body.start_at, charge_at: body.start_at, paid_count: 0, short_url: `https://rzp.io/i/${seq}` };
         rz.subs[sub.id] = sub;
         return { ...sub };
       },
@@ -157,8 +161,15 @@ const clone = (d) => {
 };
 const time = (v) => (v instanceof Date ? v.getTime() : v);
 
+const getPath = (doc, path) => path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), doc);
+const setPath = (doc, path, v) => {
+  const parts = path.split(".");
+  let o = doc;
+  for (const k of parts.slice(0, -1)) o = o[k] = o[k] && typeof o[k] === "object" ? o[k] : {};
+  o[parts[parts.length - 1]] = v;
+};
 function matchOne(doc, key, cond) {
-  const val = doc[key];
+  const val = getPath(doc, key);
   if (cond && typeof cond === "object" && !(cond instanceof Date) && !Array.isArray(cond)) {
     if ("$ne" in cond) return Array.isArray(val) ? !val.includes(cond.$ne) : val !== cond.$ne;
     if ("$nin" in cond) return !cond.$nin.includes(val);
@@ -173,7 +184,7 @@ function matches(doc, filter) {
   return Object.entries(filter).every(([k, c]) => (k === "$or" ? c.some((f) => matches(doc, f)) : matchOne(doc, k, c)));
 }
 function applyUpdate(doc, update) {
-  for (const [k, v] of Object.entries(update.$set || {})) doc[k] = v;
+  for (const [k, v] of Object.entries(update.$set || {})) setPath(doc, k, v);
   for (const [k, v] of Object.entries(update.$addToSet || {})) {
     doc[k] = doc[k] || [];
     const vals = v && typeof v === "object" && "$each" in v ? v.$each : [v];
@@ -185,7 +196,7 @@ function applyUpdate(doc, update) {
     if (v.$slice && v.$slice < 0) doc[k] = doc[k].slice(v.$slice);
   }
   for (const [k, v] of Object.entries(update.$max || {})) {
-    if (doc[k] == null || time(v) > time(doc[k])) doc[k] = v;
+    if (getPath(doc, k) == null || time(v) > time(getPath(doc, k))) setPath(doc, k, v);
   }
 }
 
@@ -204,6 +215,10 @@ function installFakeDb() {
     await tick();
     for (const d of store.values()) if (matches(d, filter)) return clone(d);
     return null;
+  };
+  Stockist.find = (filter = {}) => {
+    const q = { limit() { return q; }, then(res, rej) { return tick().then(() => [...store.values()].filter((d) => matches(d, filter)).map(clone)).then(res, rej); } };
+    return q;
   };
   // Single synchronous section after one await == atomic, like MongoDB.
   Stockist.findOneAndUpdate = async (filter, update, opts = {}) => {

@@ -52,6 +52,8 @@ router.get("/checkout", (req, res) => {
 // idempotent (they check Razorpay's refund list first).
 router.post("/admin/:stockistId/autopay/resume", authenticate, isAdmin, c.adminResumeAutopay);
 router.post("/admin/:stockistId/autopay/sync", authenticate, isAdmin, c.adminSyncAutopay);
+router.post("/admin/:stockistId/autopay/replace", authenticate, isAdmin, c.adminStartReplacement);
+router.post("/admin/:stockistId/autopay/replacement/finalize", authenticate, isAdmin, c.adminFinalizeReplacement);
 router.get("/admin/refunds", authenticate, isAdmin, c.adminListRefunds);
 router.post("/admin/refunds/sweep", authenticate, isAdmin, c.adminSweepRefunds);
 router.get("/admin/refunds/:paymentId", authenticate, isAdmin, c.adminGetRefund);

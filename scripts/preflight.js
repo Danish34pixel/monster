@@ -22,5 +22,14 @@ if (process.env.NODE_ENV !== "production") {
   console.warn(`NODE_ENV is '${process.env.NODE_ENV}'. Expected 'production' for deploy.`);
 }
 
+// The maintenance billing start must parse and be 00:00 IST on a 1st; otherwise fail the deploy.
+try {
+  const { getBillingStart } = require("../config/stockistBilling");
+  console.log(`Stockist billing start: ${getBillingStart().toISOString()}`);
+} catch (e) {
+  console.error(e.message);
+  ok = false;
+}
+
 if (!ok) process.exit(1);
 console.log("Preflight passed: required production env configuration looks valid.");

@@ -3,8 +3,37 @@ const REGISTRATION_FEE_PAISE = Number(process.env.STOCKIST_REGISTRATION_FEE_PAIS
 const MAINTENANCE_FEE_PAISE = Number(process.env.STOCKIST_MAINTENANCE_FEE_PAISE || 10000); // Rs.100 / month
 const GRACE_DAYS = Number(process.env.STOCKIST_GRACE_DAYS || 7);
 const DAY_MS = 86400000;
-// Monthly maintenance never starts before this date (1 April 2027, IST by default).
-const BILLING_START = new Date(process.env.STOCKIST_BILLING_START || "2027-04-01T00:00:00+05:30");
+const IST_OFFSET_MS = 330 * 60 * 1000; // Asia/Kolkata is UTC+05:30 all year (no DST)
+const DEFAULT_BILLING_START = "2027-04-01T00:00:00+05:30";
+
+// Master switch for stockist payments (registration fee + monthly maintenance).
+// OFF unless STOCKIST_PAYMENTS_ENABLED=true: registration is free and nobody is
+// blocked. Read on every call, like STOCKIST_BILLING_START.
+function paymentsEnabled() {
+  return String(process.env.STOCKIST_PAYMENTS_ENABLED || "").trim().toLowerCase() === "true";
+}
+
+/**
+ * The first date monthly maintenance may be charged: 00:00 IST on the 1st of a
+ * month. Read from STOCKIST_BILLING_START on every call (cheap) so a misconfigured
+ * value is caught by `npm run preflight` and can never silently disable the
+ * rule: an unparsable or non-"1st 00:00 IST" value THROWS instead of falling back.
+ */
+function getBillingStart() {
+  const raw = process.env.STOCKIST_BILLING_START || DEFAULT_BILLING_START;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    throw new Error(`STOCKIST_BILLING_START is not a valid date: "${raw}"`);
+  }
+  const ist = new Date(d.getTime() + IST_OFFSET_MS);
+  const aligned =
+    ist.getUTCDate() === 1 && ist.getUTCHours() === 0 && ist.getUTCMinutes() === 0 &&
+    ist.getUTCSeconds() === 0 && ist.getUTCMilliseconds() === 0;
+  if (!aligned) {
+    throw new Error(`STOCKIST_BILLING_START must be 00:00 IST on the 1st of a month (e.g. ${DEFAULT_BILLING_START}), got "${raw}"`);
+  }
+  return d;
+}
 
 // "Next month": same calendar day one month later (clamped to month end).
 function addOneMonth(date) {
@@ -17,16 +46,47 @@ function addOneMonth(date) {
   return d;
 }
 
-// First maintenance due date: registration + 1 month, but never before BILLING_START.
+// The earliest 00:00 IST on a 1st-of-month that is at or after `date`.
+function nextFirstOfMonthIST(date) {
+  const t = new Date(date).getTime();
+  const ist = new Date(t + IST_OFFSET_MS);
+  const y = ist.getUTCFullYear();
+  const m = ist.getUTCMonth();
+  const thisFirst = Date.UTC(y, m, 1) - IST_OFFSET_MS;
+  return new Date(t <= thisFirst ? thisFirst : Date.UTC(y, m + 1, 1) - IST_OFFSET_MS);
+}
+
+// First maintenance due date for a stockist who just registered: one month
+// after registration, never before the billing start, and always on a 1st
+// (00:00 IST) so every stockist is billed on the same monthly calendar.
 function firstMaintenanceDue(date) {
-  const d = addOneMonth(date);
-  return Number.isNaN(BILLING_START.getTime()) || d >= BILLING_START ? d : new Date(BILLING_START);
+  const start = getBillingStart();
+  const base = addOneMonth(date);
+  return base <= start ? new Date(start) : nextFirstOfMonthIST(base);
 }
 
 function parseDate(value) {
   if (!value) return null;
   const d = value instanceof Date ? value : new Date(value);
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+// A stored due date earlier than the billing start is treated AS the billing
+// start: nobody is charged or blocked for maintenance before then.
+function effectiveDueDate(value) {
+  const start = getBillingStart();
+  const d = parseDate(value);
+  return d && d > start ? d : new Date(start);
+}
+
+/**
+ * Unix seconds for a Razorpay subscription's `start_at`, or undefined when the
+ * first charge should happen right after authorization (already overdue).
+ * Never earlier than the billing start.
+ */
+function subscriptionStartAtSeconds(dueValue, nowMs = Date.now()) {
+  const eff = effectiveDueDate(dueValue);
+  return eff.getTime() > nowMs + 15 * 60 * 1000 ? Math.floor(eff.getTime() / 1000) : undefined;
 }
 
 /**
@@ -38,10 +98,11 @@ function parseDate(value) {
  *   date is derived from registrationPaidAt (or createdAt) + 1 month. If no
  *   usable date exists at all the account is treated as blocked until a charge
  *   sets a valid date.
+ * - No due date is ever earlier than the billing start (see effectiveDueDate).
  */
 function getBillingState(stockist, now = new Date()) {
   const none = { required: false, registrationDue: false, inGrace: false, blocked: false, dueDate: null, blockAt: null, dueDateDerived: false, invalidBillingData: false };
-  if (!stockist || !stockist.maintenanceRequired) return none;
+  if (!paymentsEnabled() || !stockist || !stockist.maintenanceRequired) return none;
 
   if (stockist.registrationFeeStatus !== "paid") {
     return { ...none, required: true, registrationDue: true };
@@ -60,6 +121,7 @@ function getBillingState(stockist, now = new Date()) {
     // No way to know when payment is due: fail closed, never fail open.
     return { ...none, required: true, blocked: true, invalidBillingData: true };
   }
+  due = effectiveDueDate(due);
 
   const blockAt = new Date(due.getTime() + GRACE_DAYS * DAY_MS);
   return {
@@ -77,9 +139,17 @@ module.exports = {
   REGISTRATION_FEE_PAISE,
   MAINTENANCE_FEE_PAISE,
   GRACE_DAYS,
+  IST_OFFSET_MS,
+  DEFAULT_BILLING_START,
+  paymentsEnabled,
+  getBillingStart,
+  // Back-compat for callers that read the value as a property.
+  get BILLING_START() { return getBillingStart(); },
   addOneMonth,
+  nextFirstOfMonthIST,
   firstMaintenanceDue,
-  BILLING_START,
+  effectiveDueDate,
+  subscriptionStartAtSeconds,
   parseDate,
   getBillingState,
 };

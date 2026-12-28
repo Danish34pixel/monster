@@ -5,7 +5,7 @@ const Medicine = require("../models/Medicine");
 const User = require("../models/User");
 const { uploadToCloudinary } = require("../config/cloudinary");
 const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
-const { firstMaintenanceDue } = require("../config/stockistBilling");
+const { firstMaintenanceDue, paymentsEnabled } = require("../config/stockistBilling");
 const {
   issueAccessToken,
   issueRefreshToken,
@@ -359,8 +359,11 @@ exports.registerStockist = async (req, res) => {
     // account). No request field can grant the exemption.
     const createdByAdmin = !!(req.user && req.user.role === "admin");
 
+    // While payments are switched off, every signup gets the same waiver.
+    const feeWaived = createdByAdmin || !paymentsEnabled();
+
     payload.maintenanceRequired = true;
-    if (createdByAdmin) {
+    if (feeWaived) {
       // Onboarding fee waived; monthly maintenance (and the grace/blocking
       // rules) still apply, starting one month after creation.
       const now = new Date();
@@ -374,7 +377,7 @@ exports.registerStockist = async (req, res) => {
 
     const stockist = await Stockist.create(payload);
 
-    if (createdByAdmin) {
+    if (feeWaived) {
       return res.status(201).json({
         success: true,
         message: "Registration received. Your account is pending admin approval.",
@@ -506,10 +509,19 @@ exports.approveStockist = async (req, res) => {
     }
 
     if (stockist.registrationFeeStatus !== "paid") {
-      return res.status(400).json({
-        success: false,
-        message: "Registration fee has not been paid by this stockist yet",
-      });
+      if (paymentsEnabled()) {
+        return res.status(400).json({
+          success: false,
+          message: "Registration fee has not been paid by this stockist yet",
+        });
+      }
+      // Signed up before payments were switched off: waive the fee for good, so
+      // turning payments back on does not ask an approved stockist for it.
+      const now = new Date();
+      stockist.registrationFeeStatus = "paid";
+      stockist.registrationFeeWaived = true;
+      stockist.registrationPaidAt = now;
+      stockist.maintenanceNextDueDate = firstMaintenanceDue(now);
     }
 
     stockist.approved = true;
