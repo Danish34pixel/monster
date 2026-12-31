@@ -24,18 +24,43 @@ exports.getMedicines = async (req, res) => {
       filter.stockists = new mongoose.Types.ObjectId(String(stockistId));
     }
 
+    if (req.query.q !== undefined) {
+      const query = typeof req.query.q === "string" ? req.query.q.trim() : "";
+      if (!query || query.length > 120) {
+        return res.status(400).json({ success: false, message: "Invalid medicine name" });
+      }
+      const pattern = escapeRegex(query);
+      filter.name = new RegExp(req.query.exact === "true" ? "^" + pattern + "$" : pattern, "i");
+      filter.active = { $ne: false };
+    }
+
+    let matchedCompanyId;
+    if (req.query.companyName !== undefined) {
+      const name = typeof req.query.companyName === "string" ? req.query.companyName.trim() : "";
+      if (!name || name.length > 120) {
+        return res.status(400).json({ success: false, message: "Invalid company name" });
+      }
+      const exactName = new RegExp("^" + escapeRegex(name) + "$", "i");
+      const company = await Company.findOne({ name: exactName }).select("_id").lean();
+      filter.active = { $ne: false };
+      filter.$or = [{ company: null, companyName: exactName }];
+      matchedCompanyId = company?._id || null;
+      if (company) filter.$or.push({ company: matchedCompanyId });
+    }
+
     const totalMedicines = await Medicine.countDocuments(filter);
     const data = await Medicine.find(filter)
       .select(
         "name genericName manufacturer price category company companyName stockists stockistNames active createdAt updatedAt",
       )
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean();
 
     return res.json({
       success: true,
+      matchedCompanyId,
       currentPage: page,
       totalPages: Math.ceil(totalMedicines / limit),
       totalMedicines,
