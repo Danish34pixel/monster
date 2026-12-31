@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const Announcement = require("../models/Announcement");
 const AnnouncementRead = require("../models/AnnouncementRead");
 const { authenticate, isAdmin } = require("../middleware/auth");
+const { describeError } = require("../utils/safeLog");
 
 const router = express.Router();
 const ELIGIBLE_ROLES = new Set([
@@ -93,7 +94,7 @@ router.get("/active", authenticate, async (req, res) => {
       .lean();
     return res.json({ success: true, data: announcements });
   } catch (error) {
-    console.error("Active announcements error:", error);
+    console.error("Active announcements error:", describeError(error));
     return res
       .status(500)
       .json({ success: false, message: "Failed to fetch announcements." });

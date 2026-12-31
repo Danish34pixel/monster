@@ -3,6 +3,7 @@ const Purchaser = require("../models/Purchaser");
 const Stockist = require("../models/Stockist");
 const { sendMail } = require("../utils/mailer");
 const { emailQueue } = require("../queues/emailQueue");
+const { describeError } = require("../utils/safeLog");
 
 // Create a purchasing-card request and notify selected stockists
 exports.createRequest = async (req, res) => {
@@ -83,7 +84,7 @@ exports.createRequest = async (req, res) => {
 
     res.json({ success: true, message: "Requested", data: purchReq });
   } catch (err) {
-    console.error("createRequest error", err);
+    console.error("createRequest error", describeError(err));
     res.status(500).json({ success: false, message: err.message });
   }
 };
@@ -146,7 +147,7 @@ exports.approveViaLink = async (req, res) => {
       `${frontendBase}/?purchasing_request=${reqDoc._id}&status=pending`
     );
   } catch (err) {
-    console.error("approveViaLink error", err);
+    console.error("approveViaLink error", describeError(err));
     return res.status(500).send("Internal server error");
   }
 };
@@ -214,7 +215,7 @@ exports.approve = async (req, res) => {
     await reqDoc.save();
     res.json({ success: true, data: reqDoc });
   } catch (err) {
-    console.error("approve error", err);
+    console.error("approve error", describeError(err));
     res.status(500).json({ success: false, message: err.message });
   }
 };

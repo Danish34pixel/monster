@@ -7,9 +7,8 @@ const { describeError } = require("../utils/safeLog");
 
 exports.getMedicines = async (req, res) => {
   try {
-    let { page = 1, limit = 10, stockist: stockistId } = req.query;
-    page = Number.parseInt(page, 10) || 1;
-    limit = Math.min(1000, Number.parseInt(limit, 10) || 10);
+    const { page, limit } = pagination(req.query);
+    const { stockist: stockistId } = req.query;
 
     // See the matching company endpoint: querying the global first page made
     // stockist-linked medicines disappear once more than 10 records existed.

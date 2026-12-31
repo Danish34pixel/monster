@@ -18,6 +18,7 @@ const signupSchema = z.object({
     .string()
     .trim()
     .url("drugLicenseImage must be a valid URL")
+    .regex(/^https?:\/\//i, "drugLicenseImage must be a web address")
     .optional(),
 });
 
@@ -77,7 +78,8 @@ const staffCreateSchema = z.object({
   contact: z.string().trim().min(7).max(20),
   email: email.optional(),
   address: z.string().trim().max(200).optional(),
-  password: z.string().min(6).max(128).optional(),
+  // An empty field means "no password", as before.
+  password: z.preprocess((v) => (v === "" ? undefined : v), password.optional()),
   currentWorkingPlace: z.string().trim().max(200).optional(),
   isFresher: z.union([z.boolean(), z.string()]).optional(),
   stockist: z.string().trim().optional(),

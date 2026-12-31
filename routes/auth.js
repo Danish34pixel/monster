@@ -68,6 +68,11 @@ function sanitizeUser(userDoc, role) {
   delete obj.password;
   delete obj.resetPasswordToken;
   delete obj.resetPasswordExpires;
+  // Clients keep this object in browser or app storage, so identity documents
+  // stay out of it. Screens that show them fetch the record itself.
+  for (const field of ["aadharNo", "aadharImage", "aadharCard", "aadharPublicId", "imagePublicId"]) {
+    delete obj[field];
+  }
   if (role) obj.role = role;
   return obj;
 }
@@ -325,12 +330,20 @@ router.post(
           .json({ success: false, message: "Email already registered" });
       }
 
-      const hashedPassword = await bcrypt.hash(password, 12);
+      if (String(password).length < 8 || String(password).length > 128) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Password must be 8 to 128 characters." });
+      }
+
+      // Checked before the identity documents are uploaded, so a refused signup
+      // leaves no copy of them in cloud storage.
+      const workplace = await resolveStaffWorkplaceFromPayload(req.body || {});
+      const hashedPassword = await bcrypt.hash(String(password), 12);
       const [imgRes, aadharRes] = await Promise.all([
         uploadToCloudinary(req.files.image[0], "medtek/staff"),
         uploadToCloudinary(req.files.aadharCard[0], "medtek/staff"),
       ]);
-      const workplace = await resolveStaffWorkplaceFromPayload(req.body || {});
 
       const staff = await Staff.create({
         fullName,

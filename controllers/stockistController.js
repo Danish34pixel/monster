@@ -311,6 +311,10 @@ exports.createStockist = async (req, res) => {
       .status(201)
       .json({ success: true, data: sanitizeStockist(stockist) });
   } catch (err) {
+    // Two identical requests can both pass the lookup; the unique index decides.
+    if (err && err.code === 11000) {
+      return res.status(409).json({ success: false, message: "Email already in use" });
+    }
     if (String(err.message || "").includes("already in use")) {
       return res.status(400).json({ success: false, message: err.message });
     }
@@ -333,6 +337,13 @@ exports.registerStockist = async (req, res) => {
         success: false,
         message: "A valid contact number (7-20 characters) is required.",
       });
+    }
+
+    // Login refuses passwords under 8 characters, so such an account could never
+    // be used. An omitted password is still accepted, as before.
+    const password = req.body.password ? String(req.body.password) : "";
+    if (password && (password.length < 8 || password.length > 128)) {
+      return res.status(400).json({ success: false, message: "Password must be 8 to 128 characters." });
     }
 
     // Run the independent slow steps concurrently: uniqueness check, password
@@ -371,6 +382,9 @@ exports.registerStockist = async (req, res) => {
       data: sanitizeStockist(stockist),
     });
   } catch (err) {
+    if (err && err.code === 11000) {
+      return res.status(409).json({ success: false, message: "Email already in use" });
+    }
     if (String(err.message || "").includes("already in use")) {
       return res.status(400).json({ success: false, message: err.message });
     }

@@ -1,6 +1,7 @@
 const Medicine = require("../models/Medicine");
 const Stockist = require("../models/Stockist");
 const Company = require("../models/Company");
+const { describeError } = require("../utils/safeLog");
 
 // lightweight normalization helpers copied from frontend logic (safe server-side)
 function normalize(s) {
@@ -123,7 +124,7 @@ exports.backfillDryRun = async (req, res) => {
 
     return res.json({ success: true, count: report.length, report });
   } catch (err) {
-    console.error("backfillDryRun error", err);
+    console.error("backfillDryRun error", describeError(err));
     res.status(500).json({ success: false, message: err.message });
   }
 };

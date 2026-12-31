@@ -318,7 +318,7 @@ router.get("/requests", authenticate, async (req, res) => {
       .sort({ createdAt: -1 });
     return res.json({ success: true, data: requests });
   } catch (err) {
-    console.error("List requests error:", err);
+    console.error("List requests error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to list requests" });
   }
 });

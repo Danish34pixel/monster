@@ -17,7 +17,8 @@ const SUBSCRIPTION_PLANS = {
   },
 };
 
-const getPlan = (key) => SUBSCRIPTION_PLANS[key] || null;
-const isValidPlanKey = (key) => key in SUBSCRIPTION_PLANS;
+// Own keys only: "toString" and "__proto__" are not plans.
+const isValidPlanKey = (key) => typeof key === "string" && Object.hasOwn(SUBSCRIPTION_PLANS, key);
+const getPlan = (key) => (isValidPlanKey(key) ? SUBSCRIPTION_PLANS[key] : null);
 
 module.exports = { SUBSCRIPTION_PLANS, getPlan, isValidPlanKey };

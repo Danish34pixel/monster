@@ -122,6 +122,12 @@ app.use(
   }),
 );
 
+// API responses can hold private data: no browser, proxy or CDN may store them.
+app.use(["/api", "/reset-password"], (req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
+
 // CORS configuration & middleware
 // This must be placed BEFORE body parsers to ensure that even error responses
 // from the body parser (like 413 Entity Too Large) include CORS headers.
@@ -390,6 +396,12 @@ app.use((error, req, res, next) => {
   }
 
   console.error("Global error handler:", describeError(error));
+
+  // A request the parsers could not read is the client's error, not ours.
+  const status = Number(error && (error.status || error.statusCode));
+  if (status >= 400 && status < 500) {
+    return res.status(status).json({ success: false, message: "Invalid request" });
+  }
 
   if (error && error.name === "ValidationError") {
     return res.status(400).json({

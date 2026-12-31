@@ -8,6 +8,7 @@ const ChatBlock = require("../models/ChatBlock");
 const Purchaser = require("../models/Purchaser");
 const { authenticate } = require("../middleware/auth");
 const { acceptLimiter, urgentCreateLimiter, chatLimiter } = require("../middleware/rateLimiters");
+const { describeError } = require("../utils/safeLog");
 
 // Lengths match the schema, so oversize input is a 400 rather than a save error.
 const MAX_ITEMS = 100;
@@ -111,7 +112,7 @@ router.post("/create", authenticate, urgentCreateLimiter, async (req, res) => {
 
     return res.status(201).json({ success: true, data: normalizeItems(request.toObject()) });
   } catch (err) {
-    console.error("UrgentRequest create error:", err);
+    console.error("UrgentRequest create error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to create urgent request." });
   }
 });
@@ -150,7 +151,7 @@ router.get("/mine", authenticate, async (req, res) => {
 
     return res.json({ success: true, data: result });
   } catch (err) {
-    console.error("UrgentRequest mine error:", err);
+    console.error("UrgentRequest mine error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch requests." });
   }
 });
@@ -171,7 +172,7 @@ router.get("/pending", authenticate, async (req, res) => {
       .lean();
     return res.json({ success: true, data: requests.map(normalizeItems) });
   } catch (err) {
-    console.error("UrgentRequest pending error:", err);
+    console.error("UrgentRequest pending error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch pending requests." });
   }
 });
@@ -220,7 +221,7 @@ router.get("/dashboard", authenticate, async (req, res) => {
       accepted,
     });
   } catch (err) {
-    console.error("UrgentRequest dashboard error:", err);
+    console.error("UrgentRequest dashboard error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch dashboard." });
   }
 });
@@ -258,7 +259,7 @@ router.get("/accepted", authenticate, async (req, res) => {
 
     return res.json({ success: true, data: result });
   } catch (err) {
-    console.error("UrgentRequest accepted error:", err);
+    console.error("UrgentRequest accepted error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch accepted requests." });
   }
 });
@@ -301,7 +302,7 @@ router.post("/:id/accept", acceptLimiter, authenticate, async (req, res) => {
       ownerName: owner?.medicalName || owner?.ownerName || updated.createdByName,
     });
   } catch (err) {
-    console.error("UrgentRequest accept error:", err);
+    console.error("UrgentRequest accept error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to accept request." });
   }
 });
@@ -329,7 +330,7 @@ router.post("/:id/cancel", authenticate, async (req, res) => {
     }
     return res.json({ success: true, data: normalizeItems(updated.toObject()) });
   } catch (err) {
-    console.error("UrgentRequest cancel error:", err);
+    console.error("UrgentRequest cancel error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to cancel request." });
   }
 });
@@ -368,7 +369,7 @@ router.get("/:id", authenticate, async (req, res) => {
 
     return res.json({ success: true, data: result });
   } catch (err) {
-    console.error("UrgentRequest get error:", err);
+    console.error("UrgentRequest get error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch request." });
   }
 });
@@ -433,7 +434,7 @@ router.get("/:id/messages", authenticate, async (req, res) => {
     const messages = all.filter((m) => !blockedIds.has(String(m.senderId)));
     return res.json({ success: true, data: messages });
   } catch (err) {
-    console.error("UrgentRequest messages GET error:", err);
+    console.error("UrgentRequest messages GET error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch messages." });
   }
 });
@@ -481,7 +482,7 @@ router.post("/:id/messages", authenticate, chatLimiter, async (req, res) => {
     });
     return res.status(201).json({ success: true, data: msg });
   } catch (err) {
-    console.error("UrgentRequest messages POST error:", err);
+    console.error("UrgentRequest messages POST error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to send message." });
   }
 });
@@ -513,7 +514,7 @@ router.post("/:id/report", authenticate, chatLimiter, async (req, res) => {
     });
     return res.status(201).json({ success: true, message: "Report submitted. Our team will review it." });
   } catch (err) {
-    console.error("UrgentRequest report error:", err);
+    console.error("UrgentRequest report error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to submit report." });
   }
 });
@@ -535,7 +536,7 @@ router.post("/:id/block", authenticate, async (req, res) => {
     );
     return res.json({ success: true, message: "User blocked." });
   } catch (err) {
-    console.error("UrgentRequest block error:", err);
+    console.error("UrgentRequest block error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to block user." });
   }
 });

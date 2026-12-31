@@ -3,12 +3,12 @@ const pagination = require("../utils/pagination");
 const Company = require("../models/Company");
 const Stockist = require("../models/Stockist");
 const Medicine = require("../models/Medicine");
+const { describeError } = require("../utils/safeLog");
 
 exports.getCompanies = async (req, res) => {
   try {
-    let { page = 1, limit = 10, stockist: stockistId } = req.query;
-    page = Number.parseInt(page, 10) || 1;
-    limit = Math.min(1000, Math.max(1, Number.parseInt(limit, 10) || 10));
+    const { page, limit } = pagination(req.query);
+    const { stockist: stockistId } = req.query;
 
     // The stockist dashboard must not depend on a company appearing in the
     // first global page of results.  Keep the normal list behaviour intact,
@@ -336,7 +336,7 @@ exports.updateCompany = async (req, res) => {
 
     return res.json({ success: true, data: company });
   } catch (err) {
-    console.error("updateCompany error:", err);
+    console.error("updateCompany error:", describeError(err));
     return res
       .status(500)
       .json({ success: false, message: "Failed to update company" });

@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const cache = require("../utils/cache");
+const { describeError } = require("../utils/safeLog");
 
 // Simple debug endpoints. Disabled in production unless DEBUG_API=1.
 const isDebugEnabled = () => {
@@ -35,7 +36,7 @@ router.get("/clear-cache", async (req, res) => {
       deleted: !!ok,
     });
   } catch (err) {
-    console.error("debug/clear-cache error:", err);
+    console.error("debug/clear-cache error:", describeError(err));
     return res
       .status(500)
       .json({

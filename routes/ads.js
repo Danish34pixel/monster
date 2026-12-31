@@ -6,6 +6,7 @@ const Stockist = require("../models/Stockist");
 const { uploadToCloudinary } = require("../config/cloudinary");
 const { authenticate, isAdmin } = require("../middleware/auth");
 const { adUpload, handleUploadError, validateAdContent } = require("../middleware/upload");
+const { describeError } = require("../utils/safeLog");
 
 const router = express.Router();
 const ELIGIBLE_ROLES = new Set([
@@ -23,7 +24,7 @@ const removeTempFile = async (file) => {
     await fs.promises.unlink(file.path);
   } catch (error) {
     if (error.code !== "ENOENT")
-      console.error("Ads temp cleanup failed:", error);
+      console.error("Ads temp cleanup failed:", describeError(error));
   }
 };
 
@@ -104,7 +105,7 @@ router.get("/active", authenticate, async (req, res) => {
       .lean();
     return res.json({ success: true, data: ads.map(publicAd) });
   } catch (error) {
-    console.error("Active ads error:", error);
+    console.error("Active ads error:", describeError(error));
     return res
       .status(500)
       .json({ success: false, message: "Failed to fetch active ads." });
@@ -169,7 +170,7 @@ router.post(
       });
       return res.status(201).json({ success: true, data: ad });
     } catch (error) {
-      console.error("Create ad error:", error);
+      console.error("Create ad error:", describeError(error));
       if (
         error.message.includes("stockist") ||
         error.message.includes("Stockist")
