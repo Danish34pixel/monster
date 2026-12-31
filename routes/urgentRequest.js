@@ -7,7 +7,11 @@ const ChatReport = require("../models/ChatReport");
 const ChatBlock = require("../models/ChatBlock");
 const Purchaser = require("../models/Purchaser");
 const { authenticate } = require("../middleware/auth");
-const { acceptLimiter } = require("../middleware/rateLimiters");
+const { acceptLimiter, urgentCreateLimiter, chatLimiter } = require("../middleware/rateLimiters");
+
+// Lengths match the schema, so oversize input is a 400 rather than a save error.
+const MAX_ITEMS = 100;
+const tooLong = (value, max) => Boolean(value) && String(value).trim().length > max;
 
 const uid = (user) => String(user._id || user.id);
 
@@ -50,7 +54,7 @@ async function assertAccess(request, req) {
 
 // ── Medical owner: create request ────────────────────────────────────────────
 
-router.post("/create", authenticate, async (req, res) => {
+router.post("/create", authenticate, urgentCreateLimiter, async (req, res) => {
   try {
     console.log("[UrgentRequest /create] role:", req.user.role, "userId:", uid(req.user));
     if (!isMedicalOwner(req.user)) {
@@ -66,6 +70,17 @@ router.post("/create", authenticate, async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "At least one item is required.",
+      });
+    }
+
+    if (
+      items.length > MAX_ITEMS ||
+      tooLong(urgencyNote, 500) ||
+      items.some((it) => it && (tooLong(it.name, 200) || tooLong(it.description, 500)))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: `At most ${MAX_ITEMS} items; names up to 200 and notes up to 500 characters.`,
       });
     }
 
@@ -425,7 +440,7 @@ router.get("/:id/messages", authenticate, async (req, res) => {
 
 // ── Chat: post a message ──────────────────────────────────────────────────────
 
-router.post("/:id/messages", authenticate, async (req, res) => {
+router.post("/:id/messages", authenticate, chatLimiter, async (req, res) => {
   try {
     const request = await UrgentRequest.findById(req.params.id).lean();
     if (!request) {
@@ -444,6 +459,9 @@ router.post("/:id/messages", authenticate, async (req, res) => {
     const { text } = req.body || {};
     if (!text || !String(text).trim()) {
       return res.status(400).json({ success: false, message: "text is required." });
+    }
+    if (tooLong(text, 1000)) {
+      return res.status(400).json({ success: false, message: "Message is too long (1000 characters at most)." });
     }
     const otherId = isOwner ? request.acceptedBy : request.createdBy;
     if (otherId && (await ChatBlock.exists({ blockerId: otherId, blockedId: uid(req.user) }))) {
@@ -470,7 +488,7 @@ router.post("/:id/messages", authenticate, async (req, res) => {
 
 // ── Chat: report a message / block a user ────────────────────────────────────
 
-router.post("/:id/report", authenticate, async (req, res) => {
+router.post("/:id/report", authenticate, chatLimiter, async (req, res) => {
   try {
     const request = await UrgentRequest.findById(req.params.id).lean();
     if (!request) return res.status(404).json({ success: false, message: "Request not found." });

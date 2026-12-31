@@ -63,6 +63,8 @@ const userSchema = new mongoose.Schema(
       type: Date,
       select: false,
     },
+    // Raised to invalidate every token issued to this account.
+    tokenVersion: { type: Number, default: 0 },
     isVerified: {
       type: Boolean,
       default: true,
@@ -86,6 +88,8 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // accountStatus at the moment of a decline, restored on re-approval.
+    statusBeforeRejection: { type: String },
     approvedAt: {
       type: Date,
     },
@@ -124,6 +128,10 @@ const userSchema = new mongoose.Schema(
     pendingPlanKey: { type: String, trim: true },
     subscriptionStartDate: { type: Date, default: null },
     subscriptionEndDate: { type: Date, default: null },
+
+    // Purchases whose period is currently removed (refunded or disputed).
+
+    withheldPaymentIds: { type: [{ type: mongoose.Schema.Types.ObjectId }], default: undefined },
     verifiedAt: { type: Date },
     verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
     // 90-day free trial (set at signup; no payment required until it lapses)

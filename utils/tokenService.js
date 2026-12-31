@@ -27,6 +27,7 @@ function buildTokenPayload(user, role) {
     userId: String(user._id),
     email: user.email,
     role,
+    tv: Number(user.tokenVersion || 0),
   };
 }
 

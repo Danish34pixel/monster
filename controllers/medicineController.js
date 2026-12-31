@@ -1,13 +1,13 @@
 const mongoose = require("mongoose");
+const pagination = require("../utils/pagination");
 const Medicine = require("../models/Medicine");
 const Company = require("../models/Company");
 const Stockist = require("../models/Stockist");
+const { describeError } = require("../utils/safeLog");
 
 exports.getMedicines = async (req, res) => {
   try {
-    let { page = 1, limit = 10 } = req.query;
-    page = Number.parseInt(page, 10) || 1;
-    limit = Math.min(1000, Number.parseInt(limit, 10) || 10);
+    const { page, limit } = pagination(req.query);
 
     const totalMedicines = await Medicine.countDocuments();
     const data = await Medicine.find()
@@ -307,15 +307,6 @@ async function handleMedicineCreate(req, res) {
       });
     }
 
-    // DEBUG: Log creation success
-    try {
-      const fs = require("fs");
-      fs.appendFileSync(
-        "db_debug.txt",
-        `[${new Date().toISOString()}] Created medicine: ${medicine.name} (${medicine._id})\n`,
-      );
-    } catch (e) {}
-
     const updatedStockistIds = new Set();
 
     // Link to stockists provided in the payload
@@ -370,15 +361,6 @@ async function handleMedicineCreate(req, res) {
       }
     }
 
-    // DEBUG: Log linkage summary
-    try {
-      const fs = require("fs");
-      fs.appendFileSync(
-        "db_debug.txt",
-        `[${new Date().toISOString()}] Medicine '${medicine.name}' linked to ${updatedStockistIds.size} stockists\n`,
-      );
-    } catch (e) {}
-
     return res.status(201).json({
       success: true,
       data: {
@@ -396,14 +378,10 @@ async function handleMedicineCreate(req, res) {
       linkedCount: updatedStockistIds.size,
     });
   } catch (err) {
-    console.error(
-      "medicine create error:",
-      err && err.message ? err.message : err,
-    );
+    console.error("medicine create error:", describeError(err));
     return res.status(500).json({
       success: false,
       message: "Failed to create medicine",
-      error: err.message || String(err),
     });
   }
 }

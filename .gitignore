@@ -129,3 +129,17 @@ Thumbs.db
 db_debug.txt
 global_error.txt
 test-output.txt
+
+# Secrets, keys and backups that may contain credentials
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.bak
+*.backup
+*.orig
+errlog.txt

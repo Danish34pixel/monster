@@ -30,6 +30,11 @@ const PaymentModel = fakes.makePaymentModel({ uniquePaymentId: true });
 stub("models/User.js", makeModel("User"));
 stub("models/Purchaser.js", makeModel("Purchaser"));
 stub("models/Payment.js", PaymentModel);
+// Refund and dispute handling is covered against a real database.
+stub("services/paymentAdjustmentService.js", {
+  isAdjustmentEvent: () => false,
+  async syncAccess() {},
+});
 stub("utils/eventLog.js", { logEvent() {} });
 stub("controllers/stockistPaymentController.js", { handleWebhookEvent: async () => ({ handled: false }) });
 require.cache[require.resolve("razorpay")] = { id: "razorpay", filename: "razorpay", loaded: true, exports: fakes.FakeRazorpay };
@@ -210,6 +215,7 @@ for (const model of ["User", "Purchaser"]) {
     await verify(first.d, model, first.body);
     const end = first.d.subscriptionEndDate.getTime();
     const o2 = await order(first.d, model, { planKey: "monthly" });
+    rz.set("pay_f1", { order_id: o2.body.orderId, amount: 30000, status: "failed", method: "card", error_description: "declined" });
     const r = await hook({ event: "payment.failed", payload: { payment: { entity: { id: "pay_f1", order_id: o2.body.orderId, method: "card", error_description: "declined" } } } });
     assert.equal(r.code, 200);
     assert.equal(first.d.subscriptionEndDate.getTime(), end);
@@ -222,6 +228,7 @@ for (const model of ["User", "Purchaser"]) {
 
   test(`${model}: a retry on the same order after a failed attempt still activates`, async () => {
     const { d, o, payId, body } = await paid(model, "monthly");
+    rz.set("pay_f2", { order_id: o.body.orderId, amount: 30000, status: "failed" });
     await hook({ event: "payment.failed", payload: { payment: { entity: { id: "pay_f2", order_id: o.body.orderId } } } });
     assert.equal(rec(o.body.orderId).status, "failed");
     assert.equal((await verify(d, model, body)).code, 200);

@@ -1,4 +1,5 @@
 ﻿const User = require("../models/User");
+const { bumpTokenVersion } = require("../services/sessionService");
 const AdminAudit = require("../models/AdminAudit");
 
 const SAFE_USER_FIELDS =
@@ -62,6 +63,16 @@ exports.approve = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
+    // Re-approval must undo every part of an earlier decline or rejection.
+    if (u.accountStatus === "rejected") {
+      const previous = u.statusBeforeRejection;
+      const paid = u.paymentStatus === "paid";
+      u.accountStatus =
+        previous && previous !== "pending_admin_verification"
+          ? previous
+          : paid ? "active" : "pending_payment";
+      u.statusBeforeRejection = undefined;
+    }
     u.approved = true;
     u.isVerified = true;
     u.declined = false;
@@ -90,7 +101,10 @@ exports.decline = async (req, res) => {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
+    if (u.accountStatus !== "rejected") u.statusBeforeRejection = u.accountStatus;
+    u.accountStatus = "rejected";
     u.declined = true;
+    bumpTokenVersion(u);
     u.approved = false;
     u.isVerified = false;
     await u.save();

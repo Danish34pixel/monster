@@ -38,9 +38,11 @@ function makePaymentModel({ uniquePaymentId = false } = {}) {
 // payments.fetch returns.
 const rz = {
   payments: {},
+  orders: {},
+  disputes: {},
   fetchCalls: 0,
   unavailable: false,
-  reset() { this.payments = {}; this.fetchCalls = 0; this.unavailable = false; },
+  reset() { this.payments = {}; this.orders = {}; this.disputes = {}; this.fetchCalls = 0; this.unavailable = false; },
   // Register what Razorpay would report for a payment.
   set(id, over) { this.payments[id] = { id, entity: "payment", currency: "INR", status: "captured", method: "upi", ...over }; },
 };
@@ -50,7 +52,18 @@ class FakeRazorpay {
     let n = 0;
     this.orders = {
       create: async (o) => ({ id: `order_${++n}_${++seq}`, ...o }),
+      fetch: async (id) => {
+        if (!rz.orders[id]) throw Object.assign(new Error("not found"), { error: { description: "The id provided does not exist" } });
+        return { ...rz.orders[id] };
+      },
       fetchPayments: async (orderId) => ({ items: Object.values(rz.payments).filter((p) => p.order_id === orderId) }),
+    };
+    this.disputes = {
+      fetch: async (id) => {
+        if (rz.unavailable) throw new Error("ECONNRESET");
+        if (!rz.disputes[id]) throw Object.assign(new Error("not found"), { error: { description: "The id provided does not exist" } });
+        return { ...rz.disputes[id] };
+      },
     };
     this.payments = {
       fetch: async (id) => {

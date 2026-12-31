@@ -5,13 +5,14 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node --test \"tests/**/*.test.js\"",
+    "test": "node --require ./tests/helpers/isolate.js --test \"tests/**/*.test.js\"",
     "dev": "nodemon server.js",
     "worker": "node workers/emailWorker.js",
     "preflight": "node scripts/preflight.js",
     "security:test": "powershell -ExecutionPolicy Bypass -File scripts/prod_readiness_e2e.ps1"
   },
   "devDependencies": {
+    "mongodb-memory-server-core": "^10.4.3",
     "nodemon": "^3.0.1"
   },
   "keywords": [
@@ -29,21 +30,24 @@
     "dotenv": "^17.2.2",
     "express": "^5.1.0",
     "express-mongo-sanitize": "^2.2.0",
-    "express-rate-limit": "^8.1.0",
+    "express-rate-limit": "^8.7.6",
     "file-type": "^21.3.4",
     "helmet": "^7.2.0",
     "hpp": "^0.2.3",
-    "jimp": "^1.6.0",
+    "jimp": "^1.7.0",
     "jsonwebtoken": "^9.0.2",
     "jsqr": "^1.4.0",
-    "mongodb": "^6.19.0",
-    "mongoose": "^8.18.1",
-    "multer": "^2.0.2",
-    "nodemailer": "^8.0.5",
+    "mongodb": "^6.22.0",
+    "mongoose": "^8.24.15",
+    "multer": "^2.5.0",
+    "nodemailer": "^11.4.1",
     "razorpay": "^2.9.8",
     "tesseract.js": "^6.0.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "xss-clean": "^0.1.4",
     "zod": "^3.24.1"
+  },
+  "overrides": {
+    "mongodb": "$mongodb"
   }
 }

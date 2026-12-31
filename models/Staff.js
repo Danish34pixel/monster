@@ -13,6 +13,8 @@ const StaffSchema = new mongoose.Schema(
     imagePublicId: { type: String, trim: true },
     aadharPublicId: { type: String, trim: true },
     password: { type: String }, // For staff login
+    // Raised to invalidate every token issued to this account.
+    tokenVersion: { type: Number, default: 0 },
     resetPasswordToken: { type: String, select: false },
     resetPasswordExpires: { type: Date, select: false },
     approved: { type: Boolean, default: true },

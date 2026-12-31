@@ -148,6 +148,15 @@ class FakeRazorpay {
 require("razorpay"); // populate the cache entry, then swap in the fake
 require.cache[require.resolve("razorpay")].exports = FakeRazorpay;
 
+// Refunds and disputes are covered against a real database, not these fakes.
+const adjustmentsPath = require.resolve("../../services/paymentAdjustmentService");
+require.cache[adjustmentsPath] = {
+  id: adjustmentsPath,
+  filename: adjustmentsPath,
+  loaded: true,
+  exports: { isAdjustmentEvent: () => false, syncAccess: async () => {} },
+};
+
 // --------------------------------------------------- in-memory Stockist DB
 const store = new Map();
 const refundStore = new Map();

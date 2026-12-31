@@ -1,4 +1,5 @@
 const nodemailer = require("nodemailer");
+const { redact } = require("./safeLog");
 
 function parseBool(val) {
   if (typeof val === "boolean") return val;
@@ -34,10 +35,10 @@ function resolveSmtpConfig() {
 function logSmtpErrorDetails(context, err) {
   if (!err) return;
   console.error(`${context}:`, {
-    message: err.message,
+    message: redact(err.message),
     code: err.code,
     responseCode: err.responseCode,
-    response: err.response,
+    response: redact(err.response),
     command: err.command,
   });
 }
@@ -128,8 +129,8 @@ async function createTransporter() {
       secure,
       "user:",
       redactedUser,
-      "passwordLength:",
-      emailPass ? emailPass.length : 0,
+      "passwordSet:",
+      Boolean(emailPass),
       "useEthereal:",
       useEthereal
     );
@@ -163,7 +164,7 @@ async function sendMail({ to, subject, html, text, from }) {
     const { from: resolvedFrom } = resolveSmtpConfig();
     const effectiveFrom = from || resolvedFrom;
     if (process.env.NODE_ENV === "development")
-      console.log("sendMail: sending from=", effectiveFrom, "to=", to);
+      console.log("sendMail: sending message");
     const info = await transporter.sendMail({
       from: effectiveFrom,
       to,
@@ -193,12 +194,7 @@ async function sendMail({ to, subject, html, text, from }) {
         });
         const { from: resolvedFrom } = resolveSmtpConfig();
         const effectiveFrom = from || resolvedFrom || testAccount.user;
-        console.log(
-          "sendMail: ethereal fallback from=",
-          effectiveFrom,
-          "to=",
-          to
-        );
+        console.log("sendMail: using ethereal fallback");
         const info = await fallbackTransporter.sendMail({
           from: effectiveFrom,
           to,
@@ -207,7 +203,10 @@ async function sendMail({ to, subject, html, text, from }) {
           html,
         });
         const previewUrl = nodemailer.getTestMessageUrl(info) || null;
-        console.log("Ethereal preview URL:", previewUrl);
+        // The preview shows the whole message, including any reset link.
+        if (process.env.NODE_ENV === "development") {
+          console.log("Ethereal preview URL:", previewUrl);
+        }
         return { info, previewUrl };
       } catch (ethErr) {
         logSmtpErrorDetails("sendMail: Ethereal fallback also failed", ethErr);
@@ -226,8 +225,7 @@ async function sendMail({ to, subject, html, text, from }) {
 async function verifyMailerOnStartup() {
   const { user, pass, host, port } = resolveSmtpConfig();
 
-  console.log("Mailer startup check -> SMTP_USER:", user || "(not set)");
-  console.log("Mailer startup check -> SMTP_PASS length:", pass ? pass.length : 0);
+  console.log("Mailer startup check -> SMTP_USER set:", Boolean(user), "| SMTP_PASS set:", Boolean(pass));
 
   if (parseBool(process.env.USE_ETHEREAL)) {
     console.warn("Mailer startup check: USE_ETHEREAL=true — skipping real Gmail SMTP verification.");

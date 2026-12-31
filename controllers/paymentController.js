@@ -3,6 +3,8 @@ const Razorpay = require("razorpay");
 const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Payment = require("../models/Payment");
+const WebhookEvent = require("../models/WebhookEvent");
+const adjustments = require("../services/paymentAdjustmentService");
 const { getPlan, isValidPlanKey } = require("../config/subscriptionPlans");
 const { logEvent } = require("../utils/eventLog");
 
@@ -55,8 +57,10 @@ function applySubscription(doc, planKey) {
   doc.paidAt = now;
   doc.pendingPlanKey = undefined;
   doc.paymentStatus = "paid";
-  // Payment is what grants access; no separate admin approval step.
-  doc.accountStatus = "active";
+  // Payment is what grants access; no separate admin approval step. It never
+  // overturns an admin's rejection: the money is recorded, access stays off.
+  const rejected = doc.accountStatus === "rejected" || doc.declined === true;
+  if (!rejected) doc.accountStatus = "active";
   doc.paymentRequired = false;
   doc.isTrialActive = false;
   return { start: doc.subscriptionStartDate, end: doc.subscriptionEndDate };
@@ -83,6 +87,32 @@ async function adoptLegacyOrder(account, orderId) {
   }
 }
 
+// Saves only if the fields the calculation was based on are unchanged, so two
+// orders settling together cannot lose a period, and a rejection made in the
+// meantime is not overwritten.
+async function grantSubscription(account, { planKey, orderId, paymentId }) {
+  let { doc } = account;
+  for (let attempt = 1; ; attempt++) {
+    const seen = {
+      subscriptionEndDate: doc.subscriptionEndDate || null,
+      accountStatus: doc.accountStatus || null,
+    };
+    const dates = applySubscription(doc, planKey);
+    doc.razorpayPaymentId = paymentId;
+    doc.razorpayOrderId = orderId;
+    doc.$where = seen;
+    try {
+      await doc.save();
+      return { doc, dates };
+    } catch (err) {
+      if (err.name !== "DocumentNotFoundError" || attempt >= 5) throw err;
+      const fresh = await resolveAccount(doc._id, toRole(account.model));
+      if (!fresh) throw new Error("account missing");
+      doc = fresh.doc;
+    }
+  }
+}
+
 /**
  * The single place a subscription is granted (verify endpoint and webhook both
  * call it). Never trusts the browser: the payment is fetched from Razorpay and
@@ -100,7 +130,10 @@ async function settlePayment({ orderId, paymentId, account, via }) {
   if (account && (String(rec.userId) !== String(account.doc._id) || rec.userModel !== account.model)) {
     return { ok: false, status: 400, code: "user_mismatch", message: "Order does not belong to this account" };
   }
-  if (rec.activated) return { ok: true, duplicate: true, rec, doc: account && account.doc };
+  if (rec.activated) {
+    await adjustments.syncAccess(paymentId);
+    return { ok: true, duplicate: true, rec, doc: account && account.doc };
+  }
 
   let prov;
   try {
@@ -138,6 +171,9 @@ async function settlePayment({ orderId, paymentId, account, via }) {
       },
     );
     return { ok: false, status: 400, code: "payment_failed", message: "Payment was not successful." };
+  }
+  if (prov.status === "refunded" || Number(prov.amount_refunded || 0) >= rec.amount) {
+    return { ok: false, status: 400, code: "payment_refunded", message: "This payment has been refunded." };
   }
   if (prov.status !== "captured") {
     if (prov.status === "authorized") {
@@ -179,24 +215,26 @@ async function settlePayment({ orderId, paymentId, account, via }) {
   }
   if (!claimed) return { ok: true, duplicate: true, rec, doc: account && account.doc };
 
+  let granted;
   try {
     const acct = account || (await resolveAccount(rec.userId, toRole(rec.userModel)));
     if (!acct) throw new Error("account missing");
     if (!getPlan(rec.planKey)) throw new Error("plan missing");
-    const dates = applySubscription(acct.doc, rec.planKey);
-    acct.doc.razorpayPaymentId = paymentId;
-    acct.doc.razorpayOrderId = orderId;
-    await acct.doc.save();
+    const { doc, dates } = await grantSubscription(acct, { planKey: rec.planKey, orderId, paymentId });
     await Payment.updateOne(
       { _id: rec._id },
       { $set: { subscriptionStartDate: dates.start, subscriptionEndDate: dates.end } },
     );
-    return { ok: true, rec: claimed, doc: acct.doc, model: acct.model };
+    granted = { ok: true, rec: claimed, doc, model: acct.model };
   } catch (err) {
     // Release the claim so a retry (or the webhook) can finish the job.
     await Payment.updateOne({ _id: rec._id }, { $set: { activated: false } }).catch(() => {});
     throw err;
   }
+  // A dispute may have arrived before the grant. Outside the block above: the
+  // grant stands, and a retry only repeats this step.
+  await adjustments.syncAccess(paymentId);
+  return granted;
 }
 
 // POST /api/payment/create-order
@@ -323,10 +361,13 @@ exports.verify = async (req, res) => {
       });
     }
 
-    const doc = resolved.doc;
+    const doc = r.doc || resolved.doc;
     return res.json({
       success: true,
-      message: "Payment verified. Your account is active.",
+      message:
+        doc.accountStatus === "active"
+          ? "Payment verified. Your account is active."
+          : "Payment received. Please contact support about your account.",
       accountStatus: doc.accountStatus,
       subscriptionPlan: doc.subscriptionPlan,
       subscriptionEndDate: doc.subscriptionEndDate,
@@ -337,8 +378,44 @@ exports.verify = async (req, res) => {
   }
 };
 
-// POST /api/payment/webhook
+const webhookSignatureOk = (req) => {
+  const signature = req.headers["x-razorpay-signature"];
+  if (!req.rawBody || !signature) return false;
+  const expected = crypto
+    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET || "")
+    .update(req.rawBody)
+    .digest("hex");
+  return Boolean(process.env.RAZORPAY_WEBHOOK_SECRET) && safeEqualHex(expected, signature);
+};
+
+// POST /api/payment/webhook. An event id is remembered only after it has been
+// processed successfully, so a failed delivery is still retried.
 exports.webhook = async (req, res) => {
+  const header = req.headers["x-razorpay-event-id"];
+  const eventId = header && webhookSignatureOk(req) ? String(header).slice(0, 100) : null;
+  try {
+    if (eventId && (await WebhookEvent.exists({ eventId }))) {
+      return res.json({ success: true, duplicate: true });
+    }
+    let status = 200;
+    let body;
+    await processWebhook(req, {
+      status(code) { status = code; return this; },
+      json(payload) { body = payload; return this; },
+    });
+    if (eventId && status < 300) {
+      await WebhookEvent.create({ eventId }).catch((e) => {
+        if (!(e && e.code === 11000)) throw e;
+      });
+    }
+    return res.status(status).json(body);
+  } catch (err) {
+    console.error("Webhook error:", safeMsg(err));
+    return res.status(500).json({ success: false });
+  }
+};
+
+async function processWebhook(req, res) {
   try {
     const signature = req.headers["x-razorpay-signature"];
     const body = req.rawBody;
@@ -354,6 +431,22 @@ exports.webhook = async (req, res) => {
     }
 
     const event = JSON.parse(body);
+
+    if (adjustments.isAdjustmentEvent(event.event)) {
+      // The stockist handler also tracks the refunds this server itself asks for.
+      if (event.event.startsWith("refund.")) {
+        await require("./stockistPaymentController").handleWebhookEvent(event);
+      }
+      const out = await adjustments.handleAdjustmentEvent(event, req.headers["x-razorpay-event-id"]);
+      // A purchase that was never granted (refunded first, then reversed).
+      if (out.paymentId && out.orderId && !out.withheld) {
+        const pending = await Payment.findOne({ razorpayOrderId: out.orderId });
+        if (pending && !pending.activated) {
+          await settlePayment({ orderId: out.orderId, paymentId: out.paymentId, account: null, via: "webhook" });
+        }
+      }
+      return res.json({ success: true });
+    }
 
     // Stockist registration / maintenance (subscription) events
     const stockistResult = await require("./stockistPaymentController").handleWebhookEvent(event);
@@ -396,13 +489,26 @@ exports.webhook = async (req, res) => {
     if (event.event === "payment.failed") {
       // Never touches the subscription; a later successful attempt on the same
       // order can still activate it.
+      // Recorded only if Razorpay agrees that this payment of this order failed.
+      if (!paymentId) return res.json({ success: true });
+      let failed;
+      try {
+        failed = await getRazorpay().payments.fetch(paymentId);
+      } catch (err) {
+        console.error("[webhook] provider lookup failed:", safeMsg(err));
+        return res.status(500).json({ success: false });
+      }
+      if (!failed || failed.id !== paymentId || failed.order_id !== orderId) {
+        return res.status(422).json({ success: false, message: "Event rejected" });
+      }
+      if (failed.status !== "failed") return res.json({ success: true });
       await Payment.updateOne(
         { razorpayOrderId: orderId, activated: false },
         {
           $set: {
             status: "failed",
-            failureReason: String(payEntity?.error_description || payEntity?.error_code || "payment_failed").slice(0, 200),
-            method: payEntity?.method,
+            failureReason: String(failed.error_description || failed.error_code || "payment_failed").slice(0, 200),
+            method: failed.method,
           },
         },
       );
@@ -439,3 +545,6 @@ exports.webhook = async (req, res) => {
     return res.status(500).json({ success: false });
   }
 };
+
+// Exposed for tests of concurrent settlement.
+exports.__test = { settlePayment };

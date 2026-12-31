@@ -422,8 +422,11 @@ test("a charge on or after the billing start is applied normally and renews on t
     maintenanceAutopay: "authorized",
   });
   rz.subs.sub_cur = { id: "sub_cur", plan_id: "plan_test", status: "active", notes: { stockistId: String(s._id) } };
-  H.seedCharge("sub_cur", "pay_ok", { payment: { created_at: Math.floor(Date.now() / 1000) } });
   const nextFirst = cfg.nextFirstOfMonthIST(new Date(dueAt.getTime() + 1));
+  H.seedCharge("sub_cur", "pay_ok", {
+    payment: { created_at: Math.floor(Date.now() / 1000) },
+    invoice: { billing_end: Math.floor(nextFirst.getTime() / 1000) },
+  });
   const ev = {
     event: "subscription.charged",
     payload: { subscription: { entity: { id: "sub_cur", current_end: Math.floor(nextFirst.getTime() / 1000) } }, payment: { entity: { id: "pay_ok" } } },

@@ -1,10 +1,12 @@
 const express = require("express");
+const escapeRegex = require("../utils/escapeRegex");
 const bcrypt = require("bcryptjs");
 const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Stockist = require("../models/Stockist");
 const Staff = require("../models/Staff");
 const { logEvent } = require("../utils/eventLog");
+const { describeError } = require("../utils/safeLog");
 const { getBillingState } = require("../config/stockistBilling");
 const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
 
@@ -15,9 +17,8 @@ const {
   upload,
   validateUploadedFiles,
   handleUploadError,
-  cleanupUploads,
 } = require("../middleware/upload");
-const { authenticate } = require("../middleware/auth");
+const { authenticate, resolveSession } = require("../middleware/auth");
 const { validateBody } = require("../middleware/validate");
 const {
   authLimiter,
@@ -39,12 +40,21 @@ const {
   resetPassword,
   resetPasswordWithToken,
 } = require("../controllers/passwordController");
+const { verifyRefreshToken } = require("../utils/tokenService");
 const {
-  issueAccessToken,
-  issueRefreshToken,
-  verifyRefreshToken,
-  buildTokenPayload,
-} = require("../utils/tokenService");
+  issueSession,
+  rotateSession,
+  revokeSession,
+  tokenVersionMatches,
+} = require("../services/sessionService");
+const { isAccessRevoked } = require("../utils/accountStatus");
+const {
+  loginKey,
+  reserveLoginAttempt,
+  clearLoginAttempts,
+  passwordMatches,
+  LOCKED_RESPONSE,
+} = require("../utils/loginThrottle");
 const { computeTrialEndDate, checkTrialStatus } = require("../utils/trialStatus");
 
 const router = express.Router();
@@ -91,7 +101,7 @@ async function resolveStaffWorkplaceFromPayload(payload = {}) {
   if (!resolvedId) {
     if (normalizedType === "stockist") {
       const stockist = await Stockist.findOne({
-        name: { $regex: `^${name}$`, $options: "i" },
+        name: { $regex: `^${escapeRegex(name)}$`, $options: "i" },
         approved: true,
         status: "approved",
       })
@@ -100,7 +110,7 @@ async function resolveStaffWorkplaceFromPayload(payload = {}) {
       if (stockist) resolvedId = stockist._id;
     } else {
       const medical = await User.findOne({
-        medicalName: { $regex: `^${name}$`, $options: "i" },
+        medicalName: { $regex: `^${escapeRegex(name)}$`, $options: "i" },
         approved: true,
       })
         .select("_id")
@@ -157,12 +167,6 @@ router.post(
   handleUploadError,
   async (req, res) => {
     try {
-      console.log("SIGNUP REQ", {
-        contentType: req.headers["content-type"],
-        isMultipart: req.is("multipart/form-data"),
-        body: req.body,
-        file: !!req.file,
-      });
       const parse = signupSchema.safeParse(req.body || {});
       if (!parse.success) {
         return res.status(400).json({
@@ -232,19 +236,18 @@ router.post(
         paymentRequired: true,
       });
 
-      const tokenPayload = buildTokenPayload(user, "medical_owner");
+      const tokens = await issueSession(user, "medical_owner");
       return res.status(201).json({
         success: true,
         message: "Registered. Please choose a plan and pay to activate your account.",
         user: sanitizeUser(user, "medical_owner"),
-        accessToken: issueAccessToken(tokenPayload),
-        refreshToken: issueRefreshToken(tokenPayload),
+        ...tokens,
         accountStatus: "pending_payment",
         trialActive: false,
         paymentRequired: true,
       });
     } catch (error) {
-      console.error("Signup error:", error && error.stack ? error.stack : error);
+      console.error("Signup error:", describeError(error));
       if (error && error.code === 11000) {
         return res
           .status(409)
@@ -253,11 +256,9 @@ router.post(
       return res.status(500).json({
         success: false,
         message: "Server error during registration",
-        error: error.message || String(error),
       });
     }
   },
-  cleanupUploads,
 );
 
 router.get("/medical-owners", async (req, res) => {
@@ -367,7 +368,6 @@ router.post(
         .json({ success: false, message: "Server error during staff signup" });
     }
   },
-  cleanupUploads,
 );
 
 router.get("/staff-status/:id", async (req, res) => {
@@ -400,24 +400,27 @@ router.post(
       const { email, password, role } = req.body;
       const normalizedEmail = email.toLowerCase();
 
-      const account = await resolveAccountByRole(normalizedEmail, role);
-      if (!account) {
-        return res
-          .status(401)
-          .json({ success: false, message: "Invalid credentials" });
+      // Per-account lockout, checked and counted before anything is looked up.
+      const bucket = role === "medicalOwner" ? "user" : role;
+      const throttleKey = loginKey(bucket, normalizedEmail);
+      if (!(await reserveLoginAttempt(throttleKey))) {
+        return res.status(429).json(LOCKED_RESPONSE);
       }
 
-      const { user } = account;
-      const isMatch = await bcrypt.compare(password, String(user.password));
-      if (!isMatch) {
+      const account = await resolveAccountByRole(normalizedEmail, role);
+      const isMatch = await passwordMatches(password, account?.user.password);
+      if (!account || !isMatch) {
         return res
           .status(401)
           .json({ success: false, message: "Invalid credentials" });
       }
+      await clearLoginAttempts(throttleKey);
+      const { user } = account;
 
       if (account.role === "stockist") {
         const billing = getBillingState(user);
-        if (billing.registrationDue || billing.blocked) {
+        const declined = user.declined === true || user.status === "declined";
+        if (!declined && (billing.registrationDue || billing.blocked)) {
           // Payment-only token so the client can continue to checkout; this
           // is not a login token.
           return res.status(403).json({
@@ -430,11 +433,11 @@ router.post(
             maintenanceNextDueDate: user.maintenanceNextDueDate || null,
           });
         }
-        if (user.status !== "approved") {
+        if (declined || user.status !== "approved") {
           return res.status(403).json({
             success: false,
             message:
-              user.status === "declined"
+              declined
                 ? "Your registration was declined by admin."
                 : "Your account is under review. Please wait for admin approval.",
           });
@@ -454,6 +457,16 @@ router.post(
             status,
           });
         }
+      }
+
+      // An account an admin has declined gets no session at all. ("rejected"
+      // accounts are answered with their own message by the gate below.)
+      if (SUBSCRIPTION_ROLES.has(account.role) && user.declined === true && user.accountStatus !== "rejected") {
+        return res.status(403).json({
+          success: false,
+          message: "Your account has been declined. Please contact support.",
+          accountStatus: "rejected",
+        });
       }
 
       // Subscription gate: medical_owner and purchaser must be active
@@ -476,10 +489,8 @@ router.post(
             message: messages[acctStatus] || "Account not active.",
             accountStatus: acctStatus,
           };
-          if (acctStatus !== "rejected") {
-            const payload = buildTokenPayload(user, account.role);
-            blockedResponse.accessToken = issueAccessToken(payload);
-            blockedResponse.refreshToken = issueRefreshToken(payload);
+          if (!isAccessRevoked(user, account.role)) {
+            Object.assign(blockedResponse, await issueSession(user, account.role));
             blockedResponse.user = sanitizeUser(user, account.role);
           }
           return res.status(403).json(blockedResponse);
@@ -493,14 +504,12 @@ router.post(
               reason: "subscription_expired",
               expiredAt: user.subscriptionEndDate,
             });
-            const payload = buildTokenPayload(user, account.role);
             return res.status(403).json({
               success: false,
               message: "Your access has expired. Please contact support for help with your account.",
               accountStatus: "subscription_expired",
               subscriptionEndDate: user.subscriptionEndDate,
-              accessToken: issueAccessToken(payload),
-              refreshToken: issueRefreshToken(payload),
+              ...(await issueSession(user, account.role)),
               user: sanitizeUser(user, account.role),
             });
           }
@@ -520,7 +529,6 @@ router.post(
               reason: "trial_expired",
               trialEndDate: trial.trialEndDate,
             });
-            const payload = buildTokenPayload(user, account.role);
             return res.status(403).json({
               success: false,
               message:
@@ -529,17 +537,14 @@ router.post(
               trialActive: false,
               paymentRequired: true,
               trialEndDate: trial.trialEndDate,
-              accessToken: issueAccessToken(payload),
-              refreshToken: issueRefreshToken(payload),
+              ...(await issueSession(user, account.role)),
               user: sanitizeUser(user, account.role),
             });
           }
         }
       }
 
-      const payload = buildTokenPayload(user, account.role);
-      const accessToken = issueAccessToken(payload);
-      const refreshToken = issueRefreshToken(payload);
+      const { accessToken, refreshToken } = await issueSession(user, account.role);
 
       logEvent(user._id, account.role === "purchaser" ? "Purchaser" : "User", "login_success", {
         role: account.role,
@@ -573,25 +578,23 @@ router.post(
         String(decoded.email).toLowerCase(),
         decoded.role,
       );
-      if (!account || String(account.user._id) !== String(decoded.userId)) {
-        return res
-          .status(401)
-          .json({ success: false, message: "Invalid refresh token" });
+      const invalid = () =>
+        res.status(401).json({ success: false, message: "Invalid refresh token" });
+
+      if (!account || String(account.user._id) !== String(decoded.userId)) return invalid();
+
+      const current = { ...account.user.toObject(), role: decoded.role };
+      if (!tokenVersionMatches(decoded, current) || isAccessRevoked(current, decoded.role)) {
+        return invalid();
       }
 
       const { evaluateAccess } = require("../middleware/auth");
-      const blocked = await evaluateAccess({
-        ...account.user.toObject(),
-        role: decoded.role,
-      });
+      const blocked = await evaluateAccess(current);
       if (blocked) return res.status(403).json(blocked.body);
 
-      const payload = buildTokenPayload(account.user, decoded.role);
-      return res.json({
-        success: true,
-        accessToken: issueAccessToken(payload),
-        refreshToken: issueRefreshToken(payload),
-      });
+      const tokens = await rotateSession(account.user, decoded.role, decoded, refreshToken);
+      if (!tokens) return invalid();
+      return res.json({ success: true, ...tokens });
     } catch (error) {
       return res
         .status(401)
@@ -752,12 +755,68 @@ router.put(
         });
     }
   },
-  cleanupUploads,
 );
 
-router.post("/logout", authenticate, async (req, res) => {
-  return res.json({ success: true, message: "Logout successful" });
+// Ends this login only. Accepts the access token, the refresh token in the
+// body, or both, so a client whose access token has expired can still revoke
+// its session. A token issued before sessions existed has no session id, so
+// logging out with it ends every session of the account.
+router.post("/logout", async (req, res) => {
+  try {
+    const header = req.headers.authorization || "";
+    let ended = false;
+
+    if (header.startsWith("Bearer ")) {
+      const session = await resolveSession(header.slice(7)).catch((err) => {
+        if (err.name === "JsonWebTokenError" || err.name === "TokenExpiredError") return null;
+        throw err;
+      });
+      if (session && !session.failure) {
+        await endSession(session.user._id, session.user.role, session.decoded.sid);
+        ended = true;
+      }
+    }
+
+    const { refreshToken } = req.body || {};
+    if (typeof refreshToken === "string" && refreshToken) {
+      ended = (await endSessionByRefreshToken(refreshToken)) || ended;
+    }
+
+    if (!ended) {
+      return res.status(401).json({ success: false, message: "No active session to end." });
+    }
+    return res.json({ success: true, message: "Logout successful" });
+  } catch (error) {
+    console.error("Logout error:", describeError(error));
+    return res.status(500).json({ success: false, message: "Logout failed" });
+  }
 });
+
+const modelForRole = (role) =>
+  ({ stockist: Stockist, purchaser: Purchaser, staff: Staff })[role] || User;
+
+async function endSession(accountId, role, sid) {
+  if (sid) return revokeSession(sid);
+  await modelForRole(role).updateOne({ _id: accountId }, { $inc: { tokenVersion: 1 } });
+}
+
+// True when the token was genuine and can no longer be used afterwards.
+async function endSessionByRefreshToken(token) {
+  let decoded;
+  try {
+    decoded = verifyRefreshToken(token);
+  } catch {
+    return false;
+  }
+  if (decoded.sid) {
+    await revokeSession(decoded.sid);
+    return true;
+  }
+  const account = await modelForRole(decoded.role).findById(decoded.userId).lean();
+  if (!account || !tokenVersionMatches(decoded, account)) return false;
+  await endSession(account._id, decoded.role, null);
+  return true;
+}
 
 router.post(
   "/purchaser-signup",
@@ -843,13 +902,12 @@ router.post(
         paymentRequired: true,
       });
 
-      const tokenPayload = buildTokenPayload(purchaser, "purchaser");
+      const tokens = await issueSession(purchaser, "purchaser");
 
       return res.status(201).json({
         success: true,
         message: "Registered. Please choose a plan and pay to activate your account.",
-        accessToken: issueAccessToken(tokenPayload),
-        refreshToken: issueRefreshToken(tokenPayload),
+        ...tokens,
         accountStatus: "pending_payment",
         trialActive: false,
         paymentRequired: true,
@@ -860,13 +918,13 @@ router.post(
         },
       });
     } catch (error) {
-      console.error("Purchaser signup error:", error && error.stack ? error.stack : error);
+      console.error("Purchaser signup error:", describeError(error));
       return res
         .status(500)
         .json({ success: false, message: "Internal Server Error" });
     }
   },
-  cleanupUploads,
 );
 
+router.__test = { resolveStaffWorkplaceFromPayload };
 module.exports = router;

@@ -5,6 +5,8 @@ const Staff = require("../models/Staff");
 const { verifyAccessToken } = require("../utils/tokenService");
 const { checkTrialStatus } = require("../utils/trialStatus");
 const { getBillingState } = require("../config/stockistBilling");
+const { isAccessRevoked } = require("../utils/accountStatus");
+const { isSessionActive, tokenVersionMatches } = require("../services/sessionService");
 
 async function resolveUserFromToken(decoded) {
   const { userId, role } = decoded;
@@ -49,6 +51,22 @@ async function resolveUserFromToken(decoded) {
   return obj;
 }
 
+// Verifies an access token against the CURRENT database state. Throws for a bad
+// JWT; returns { failure } for a valid JWT that may no longer be used.
+async function resolveSession(token) {
+  const decoded = verifyAccessToken(token);
+  const user = await resolveUserFromToken(decoded);
+  if (!user) return { failure: "Token is valid but user no longer exists." };
+
+  const current =
+    tokenVersionMatches(decoded, user) &&
+    !isAccessRevoked(user, user.role) &&
+    (!decoded.sid || (await isSessionActive(decoded.sid, user._id)));
+  if (!current) return { failure: "Session is no longer valid. Please sign in again." };
+
+  return { user, decoded };
+}
+
 const authenticate = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
@@ -61,21 +79,19 @@ const authenticate = async (req, res, next) => {
     }
 
     const token = authHeader.slice(7);
-    let decoded;
+    let session;
     try {
-      decoded = verifyAccessToken(token);
+      session = await resolveSession(token);
     } catch (verifyErr) {
-      console.warn(`[auth] 401 VERIFY FAIL — ${req.method} ${req.path} — ${verifyErr.name}: ${verifyErr.message} — token prefix: ${token.slice(0, 20)}...`);
+      console.warn(`[auth] 401 VERIFY FAIL — ${req.method} ${req.path} — ${verifyErr.name}`);
       throw verifyErr;
     }
-    const user = await resolveUserFromToken(decoded);
 
-    if (!user) {
-      return res.status(401).json({
-        success: false,
-        message: "Token is valid but user no longer exists.",
-      });
+    // 401 makes both clients clear the dead session.
+    if (session.failure) {
+      return res.status(401).json({ success: false, message: session.failure });
     }
+    const { user, decoded } = session;
 
     // Stockists whose monthly maintenance is overdue beyond the grace period
     // lose API access until they pay (legacy stockists are never affected).
@@ -116,14 +132,8 @@ const optionalAuthenticate = async (req, res, next) => {
       return next();
     }
 
-    const token = authHeader.slice(7);
-    const decoded = verifyAccessToken(token);
-    const user = await resolveUserFromToken(decoded);
-    if (!user) {
-      req.user = null;
-      req.auth = null;
-      return next();
-    }
+    // A revoked or logged-out session is treated as anonymous.
+    const { user = null, decoded = null } = await resolveSession(authHeader.slice(7));
 
     req.user = user;
     req.auth = decoded;
@@ -228,6 +238,7 @@ const requireActiveAccount = (req, res, next) => {
 };
 
 module.exports = {
+  resolveSession,
   authenticate,
   optionalAuthenticate,
   isAdmin,

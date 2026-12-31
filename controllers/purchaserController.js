@@ -2,11 +2,15 @@ const Purchaser = require("../models/Purchaser");
 const bcrypt = require("bcryptjs");
 const fs = require("fs");
 const { uploadToCloudinary } = require("../config/cloudinary");
+const { issueSession } = require("../services/sessionService");
+const { isAccessRevoked } = require("../utils/accountStatus");
 const {
-  issueAccessToken,
-  issueRefreshToken,
-  buildTokenPayload,
-} = require("../utils/tokenService");
+  loginKey,
+  reserveLoginAttempt,
+  clearLoginAttempts,
+  passwordMatches,
+  LOCKED_RESPONSE,
+} = require("../utils/loginThrottle");
 
 function safePurchaser(purchaser) {
   if (!purchaser) return null;
@@ -83,27 +87,34 @@ exports.loginPurchaser = async (req, res) => {
       return res.status(400).json({ success: false, message: "Email and password required." });
     }
 
-    const purchaser = await Purchaser.findOne({ email: String(email).toLowerCase() }).select("+password");
-    if (!purchaser || !purchaser.password) {
-      return res.status(401).json({ success: false, message: "Invalid email or password." });
+    // Shares its counter with /api/auth/login for the same purchaser.
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const throttleKey = loginKey("purchaser", normalizedEmail);
+    if (!(await reserveLoginAttempt(throttleKey))) {
+      return res.status(429).json(LOCKED_RESPONSE);
     }
 
-    const isMatch = await bcrypt.compare(password, purchaser.password);
-    if (!isMatch) {
+    const purchaser = await Purchaser.findOne({ email: normalizedEmail }).select("+password");
+    const isMatch = await passwordMatches(password, purchaser?.password);
+    if (!purchaser || !isMatch) {
       return res.status(401).json({ success: false, message: "Invalid email or password." });
     }
-
-    const payload = buildTokenPayload(purchaser, "purchaser");
+    await clearLoginAttempts(throttleKey);
 
     // Same subscription gate as /api/auth/login: unpaid or expired accounts
     // get tokens (to pay) but a 403 so the client shows the payment screen.
     const { evaluateAccess } = require("../middleware/auth");
     const blocked = await evaluateAccess({ ...purchaser.toObject(), role: "purchaser" });
+    // Declined or rejected accounts get no session.
+    if (isAccessRevoked(purchaser, "purchaser")) {
+      return res.status(403).json(
+        blocked ? blocked.body : { success: false, message: "Account not active.", accountStatus: "rejected" },
+      );
+    }
     if (blocked) {
       return res.status(403).json({
         ...blocked.body,
-        accessToken: issueAccessToken(payload),
-        refreshToken: issueRefreshToken(payload),
+        ...(await issueSession(purchaser, "purchaser")),
         user: safePurchaser(purchaser),
       });
     }
@@ -111,8 +122,7 @@ exports.loginPurchaser = async (req, res) => {
     return res.json({
       success: true,
       data: {
-        accessToken: issueAccessToken(payload),
-        refreshToken: issueRefreshToken(payload),
+        ...(await issueSession(purchaser, "purchaser")),
         purchaser: safePurchaser(purchaser),
       },
     });

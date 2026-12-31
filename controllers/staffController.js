@@ -1,4 +1,7 @@
 const Staff = require("../models/Staff");
+const escapeRegex = require("../utils/escapeRegex");
+const { bumpTokenVersion } = require("../services/sessionService");
+const { describeError } = require("../utils/safeLog");
 const Stockist = require("../models/Stockist");
 const User = require("../models/User");
 const mongoose = require("mongoose");
@@ -88,14 +91,14 @@ async function resolveWorkplace(body = {}, reqUser = null) {
   if (!workForId) {
     if (normalizedType === "stockist") {
       const stockist = await Stockist.findOne({
-        name: { $regex: `^${workForName}$`, $options: "i" },
+        name: { $regex: `^${escapeRegex(workForName)}$`, $options: "i" },
       })
         .select("_id name")
         .lean();
       if (stockist) workForId = stockist._id;
     } else {
       const medical = await User.findOne({
-        medicalName: { $regex: `^${workForName}$`, $options: "i" },
+        medicalName: { $regex: `^${escapeRegex(workForName)}$`, $options: "i" },
       })
         .select("_id medicalName")
         .lean();
@@ -202,7 +205,7 @@ exports.createStaff = async (req, res) => {
 
     return res.status(201).json({ success: true, data: toSafeStaff(staff) });
   } catch (err) {
-    console.error("createStaff error:", err && err.stack ? err.stack : err);
+    console.error("createStaff error:", describeError(err));
     const msg = String(err.message || "");
     if (
       msg.includes("Please select") ||
@@ -391,6 +394,7 @@ exports.declineStaff = async (req, res) => {
     }
 
     staff.approvalStatus = "declined";
+    bumpTokenVersion(staff);
     staff.approved = false;
     staff.declinedAt = new Date();
     staff.declinedBy = req.user._id;
@@ -401,3 +405,5 @@ exports.declineStaff = async (req, res) => {
     return res.status(500).json({ success: false, message: "Failed to decline staff" });
   }
 };
+
+exports.__test = { resolveWorkplace };

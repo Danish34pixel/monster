@@ -170,10 +170,12 @@ test("registration order: an already-paid previous order is settled instead of c
 });
 
 // ==================================================== registration webhook
-const paymentCaptured = (payment) => ({ event: "payment.captured", payload: { payment: { entity: payment } } });
+// Razorpay holds the same payment the event describes; the server reads it there.
+const atRazorpay = (payment) => (rz.payments[payment.id] = { ...payment });
+const paymentCaptured = (payment) => ({ event: "payment.captured", payload: { payment: { entity: atRazorpay(payment) } } });
 const orderPaid = (order, payment) => ({
   event: "order.paid",
-  payload: { order: { entity: order }, ...(payment ? { payment: { entity: payment } } : {}) },
+  payload: { order: { entity: order }, ...(payment ? { payment: { entity: atRazorpay(payment) } } : {}) },
 });
 
 test("webhook payment.captured: valid payment marks registration paid; redelivery is a no-op", async () => {
@@ -493,6 +495,7 @@ test("pending: only once it becomes halted (unrecoverable) is it cancelled, conf
 
 test("pending: webhook keeps the pending state (it is not treated as halted); admin sync realigns state without side effects", async () => {
   const s = withSubscription();
+  rz.subs.sub_1.status = "pending";
   await webhook({ event: "subscription.pending", payload: { subscription: { entity: { id: "sub_1" } } } });
   assert.equal(getDoc(s._id).maintenanceAutopay, "pending");
   rz.subs.sub_1.status = "active"; // webhook for recovery was missed
@@ -603,7 +606,8 @@ test("subscription: applies to admin-created stockists too; legacy stockists are
 // opts (see seedCharge) can break exactly one link of payment -> invoice -> subscription.
 // The webhook payload itself is NOT trusted: the controller re-fetches from Razorpay.
 const charged = (subId, paymentId, currentEndDays, opts = {}) => {
-  if (opts.seed !== false) H.seedCharge(subId, paymentId, opts);
+  // The billed period is on the invoice Razorpay returns, not only in the event.
+  if (opts.seed !== false) H.seedCharge(subId, paymentId, { ...opts, invoice: { billing_end: unixFromNow(currentEndDays), ...opts.invoice } });
   return {
     event: "subscription.charged",
     payload: {
@@ -792,6 +796,7 @@ test("stale webhook: a subscription id unknown to every stockist is acknowledged
 
 test("maintenance webhook: halted marks autopay halted; unknown subscription is acknowledged", async () => {
   const s = withSubscription();
+  rz.subs.sub_1.status = "halted";
   assert.equal((await webhook({ event: "subscription.halted", payload: { subscription: { entity: { id: "sub_1" } } } })).status, 200);
   assert.equal(getDoc(s._id).maintenanceAutopay, "halted");
   assert.equal((await webhook(charged("sub_unknown", "pay_z", 30))).status, 200);
@@ -865,8 +870,10 @@ test("paused: explicit recovery path is admin-only resume; stockist/payment toke
 
 test("paused: webhooks keep the paused/resumed state; a failed resume changes nothing", async () => {
   const s = withSubscription();
+  rz.subs.sub_1.status = "paused";
   await webhook({ event: "subscription.paused", payload: { subscription: { entity: { id: "sub_1" } } } });
   assert.equal(getDoc(s._id).maintenanceAutopay, "paused");
+  rz.subs.sub_1.status = "active";
   await webhook({ event: "subscription.resumed", payload: { subscription: { entity: { id: "sub_1" } } } });
   assert.equal(getDoc(s._id).maintenanceAutopay, "authorized");
 
@@ -943,6 +950,7 @@ test("stale refund: a pending refund stays single and tracks Razorpay's result v
   assert.equal(rz.counts.refundCreate, 1);
 
   const refundId = rz.refunds.pay_stale[0].id;
+  rz.refunds.pay_stale[0].status = "processed";
   const done = await webhook({ event: "refund.processed", payload: { refund: { entity: { id: refundId, payment_id: "pay_stale", status: "processed" } } } });
   assert.equal(done.status, 200);
   assert.equal(H.getRefund("pay_stale").status, "processed");
@@ -1134,6 +1142,7 @@ test("refund webhooks: created / processed / failed are idempotent across retrie
   assert.equal(H.getRefund("pay_stale").status, "pending");
   assert.equal((await webhook(ev("refund.speed_changed", "pending"))).status, 200);
 
+  rz.refunds.pay_stale[0].status = "processed";
   const rs = await Promise.all([1, 2, 3, 4, 5].map(() => webhook(ev("refund.processed", "processed"))));
   assert.ok(rs.every((r) => r.status === 200));
   for (let i = 0; i < 2; i++) assert.equal((await webhook(ev("refund.processed", "processed"))).status, 200);
@@ -1152,6 +1161,7 @@ test("refund webhooks: failure is tracked with a reason, idempotently, and stays
   await webhook(charged("sub_old", "pay_stale", 30));
   const refundId = rz.refunds.pay_stale[0].id;
   const failed = { event: "refund.failed", payload: { refund: { entity: { id: refundId, payment_id: "pay_stale", status: "failed" } } } };
+  rz.refunds.pay_stale[0].status = "failed";
   await Promise.all([webhook(failed), webhook(failed), webhook(failed)]);
   const rec = H.getRefund("pay_stale");
   assert.equal(rec.status, "failed");

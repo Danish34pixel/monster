@@ -5,7 +5,7 @@ const Ad = require("../models/Ad");
 const Stockist = require("../models/Stockist");
 const { uploadToCloudinary } = require("../config/cloudinary");
 const { authenticate, isAdmin } = require("../middleware/auth");
-const { adUpload, handleUploadError } = require("../middleware/upload");
+const { adUpload, handleUploadError, validateAdContent } = require("../middleware/upload");
 
 const router = express.Router();
 const ELIGIBLE_ROLES = new Set([
@@ -143,6 +143,7 @@ router.post(
       if (error) return handleUploadError(error, req, res, next);
       next();
     }),
+  validateAdContent,
   async (req, res) => {
     try {
       const textError = validateText(req.body);

@@ -19,7 +19,7 @@ const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Staff = require("../models/Staff");
 const { issueAccessToken } = require("../utils/tokenService");
-const { getBillingState, firstMaintenanceDue } = require("../config/stockistBilling");
+const { getBillingState, maintenanceDate } = require("../config/stockistBilling");
 
 const IDS = {
   admin: "507f1f77bcf86cd799439001",
@@ -91,7 +91,8 @@ test("admin can create a stockist; fee waived, maintenance kept, approved", asyn
   assert.equal(created.registrationFeeWaived, true);
   assert.ok(created.registrationPaidAt instanceof Date);
   assert.equal(created.maintenanceRequired, true);
-  assert.ok(Math.abs(created.maintenanceNextDueDate - firstMaintenanceDue(new Date())) < 60000, "first due = max(1 month, billing start)");
+  assert.equal(created.maintenanceNextDueDate.getTime(), maintenanceDate(created.registrationPaidAt).getTime(), "first due = after 4 free months");
+  assert.equal(created.billingPolicy, "free4_50");
   const state = getBillingState(created);
   assert.equal(state.registrationDue, false);
   assert.equal(state.blocked, false);
@@ -132,15 +133,16 @@ test("client-supplied billing fields cannot change admin-create billing", async 
   assert.equal(created.status, "approved");
 });
 
-test("/register self-registration still requires the onboarding fee", async () => {
+test("/register self-registration is free: no checkout, four free months", async () => {
   const { status, json } = await post("/register", {});
   assert.equal(status, 201);
-  assert.equal(json.paymentRequired, true);
-  assert.ok(json.paymentToken);
-  assert.equal(created.registrationFeeStatus, "unpaid");
-  assert.equal(created.registrationFeeWaived, undefined);
-  assert.equal(created.maintenanceRequired, true);
-  assert.equal(getBillingState(created).registrationDue, true);
+  assert.equal(json.paymentRequired, false);
+  assert.equal(json.paymentToken, undefined);
+  assert.equal(created.registrationFeeStatus, "paid");
+  assert.equal(created.registrationFeeWaived, true);
+  assert.equal(created.billingPolicy, "free4_50");
+  assert.equal(created.status, "pending");
+  assert.equal(getBillingState(created).registrationDue, false);
 });
 
 test("/register by admin waives the fee but keeps monthly maintenance", async () => {
@@ -153,10 +155,17 @@ test("/register by admin waives the fee but keeps monthly maintenance", async ()
 });
 
 test("/register ignores forged billing fields from the client", async () => {
-  const forged = { registrationFeeWaived: true, registrationFeeStatus: "paid", maintenanceRequired: false, createdByAdmin: true };
-  const { json } = await post("/register", forged);
-  assert.equal(json.paymentRequired, true);
-  assert.equal(created.registrationFeeStatus, "unpaid");
-  assert.equal(created.registrationFeeWaived, undefined);
+  const forged = {
+    registrationFeeStatus: "unpaid", maintenanceRequired: false, createdByAdmin: true, billingPolicy: "old",
+    registrationPaidAt: "2000-01-01", maintenanceNextDueDate: "2099-01-01", registrationPaymentId: "pay_forged",
+    maintenanceCredit: { grantedPaise: 999999, balancePaise: 999999 },
+  };
+  await post("/register", forged);
+  assert.equal(created.registrationFeeStatus, "paid");
   assert.equal(created.maintenanceRequired, true);
+  assert.equal(created.billingPolicy, "free4_50");
+  assert.equal(created.registrationPaymentId, undefined);
+  assert.equal(created.maintenanceCredit, undefined);
+  assert.ok(Math.abs(created.registrationPaidAt - Date.now()) < 60000);
+  assert.equal(created.maintenanceNextDueDate.getTime(), maintenanceDate(created.registrationPaidAt).getTime());
 });

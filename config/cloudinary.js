@@ -43,8 +43,6 @@ const uploadToCloudinary = async (file, folder = "medtek") => {
 
   console.log(`[Cloudinary] uploadToCloudinary invoked`, {
     folder,
-    filePath: file.path,
-    originalname: file.originalname,
     mimetype: file.mimetype,
   });
 
@@ -55,7 +53,7 @@ const uploadToCloudinary = async (file, folder = "medtek") => {
     throw new Error(errorMessage);
   }
 
-  const fileExt = path.extname(file.originalname || "");
+  const fileExt = path.extname(file.path).toLowerCase();
   const publicId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}${fileExt}`;
 
   try {
@@ -67,15 +65,14 @@ const uploadToCloudinary = async (file, folder = "medtek") => {
     });
 
     console.log(`[Cloudinary] upload result`, {
-      secure_url: result && result.secure_url,
-      public_id: result && result.public_id,
+      stored: Boolean(result && result.secure_url),
       folder,
     });
 
     if (!result || !result.secure_url) {
       const errorMessage =
         "Cloudinary upload succeeded but secure_url was missing.";
-      console.error(`[Cloudinary] ${errorMessage}`, result);
+      console.error(`[Cloudinary] ${errorMessage}`);
       throw new Error(errorMessage);
     }
 

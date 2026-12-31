@@ -1,13 +1,12 @@
 const mongoose = require("mongoose");
+const pagination = require("../utils/pagination");
 const Company = require("../models/Company");
 const Stockist = require("../models/Stockist");
 const Medicine = require("../models/Medicine");
 
 exports.getCompanies = async (req, res) => {
   try {
-    let { page = 1, limit = 10 } = req.query;
-    page = Number.parseInt(page, 10) || 1;
-    limit = Math.min(1000, Math.max(1, Number.parseInt(limit, 10) || 10));
+    const { page, limit } = pagination(req.query);
 
     const totalCompanies = await Company.countDocuments();
     const data = await Company.find()
@@ -72,14 +71,6 @@ exports.getMyCompanies = async (req, res) => {
 exports.createCompany = async (req, res) => {
   try {
     const { name, description, active, stockists, stockistIds: bodyStockistIds } = req.body;
-
-    // DEBUG: Log incoming request
-    try {
-      require("fs").appendFileSync(
-        "db_debug.txt",
-        `[${new Date().toISOString()}] createCompany req.body: ${JSON.stringify(req.body)}\n`,
-      );
-    } catch (e) {}
 
     // Combine stockists and stockistIds to be safe
     const combinedIncoming = [
@@ -182,14 +173,6 @@ exports.createCompany = async (req, res) => {
     };
 
     const company = await Company.create(payload);
-
-    // DEBUG: Log creation results
-    try {
-      require("fs").appendFileSync(
-        "db_debug.txt",
-        `[${new Date().toISOString()}] Result - Name: ${company.name}, Stockists: [${company.stockists.join(",")}], Names: [${company.stockistNames.join(",")}]\n`,
-      );
-    } catch (e) {}
 
     let updateResult = null;
     if (finalStockistIds.length > 0) {

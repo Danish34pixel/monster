@@ -3,6 +3,7 @@ const router = express.Router();
 const companyController = require("../controllers/companyController");
 const { authenticate, isAdmin } = require("../middleware/auth");
 const { validateBody } = require("../middleware/validate");
+const { limitStockistLinks } = require("../middleware/inventoryOwnership");
 const { companyCreateSchema } = require("../validation/schemas");
 
 router.get("/", companyController.getCompanies);
@@ -18,7 +19,7 @@ router.post("/", authenticate, (req, res, next) => {
     success: false,
     message: "Access denied. Insufficient privileges.",
   });
-}, validateBody(companyCreateSchema), companyController.createCompany);
+}, validateBody(companyCreateSchema), limitStockistLinks, companyController.createCompany);
 router.put(
   "/:id",
   authenticate,

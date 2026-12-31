@@ -240,7 +240,7 @@ Backend/
 Ensure all required environment variables are set in your production environment:
 
 ```bash
-MONGO_URI=mongodb+srv://username:password@cluster.mongodb.net/database
+MONGO_URI=mongodb+srv://<db_user>:<db_password>@<cluster-host>/<database>
 JWT_SECRET=your_very_secure_jwt_secret
 CLOUDINARY_CLOUD_NAME=your_cloud_name
 CLOUDINARY_API_KEY=your_api_key
@@ -315,7 +315,7 @@ If you cannot SSH into the host, you can run a protected SMTP diagnostic from th
 - Set a secret token in the deployment environment:
 
 ```env
-DEBUG_TOKEN=some-long-secret-token
+DEBUG_TOKEN=<long-random-value>
 ```
 
 - Deploy the update. Then call the endpoint (from a safe environment) with the header `x-debug-token: <token>` and a JSON body `{ "to": "you@example.com" }`.

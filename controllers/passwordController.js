@@ -1,4 +1,8 @@
 const bcrypt = require("bcryptjs");
+const { resetPageUrl } = require("../config/urls");
+const { bumpTokenVersion } = require("../services/sessionService");
+const { revokeStockistPaymentTokens } = require("../utils/stockistPaymentToken");
+const { redact, describeError } = require("../utils/safeLog");
 const { sendMail } = require("../utils/mailer");
 const { buildPasswordResetEmail } = require("../utils/emailTemplete");
 const {
@@ -15,17 +19,10 @@ const {
 // The reset-password page is now served directly by this backend — see
 // routes/resetPasswordPage.js (GET/POST /reset-password/:token) — so the
 // emailed link no longer depends on a separately-hosted frontend at all.
-// Override via RESET_PASSWORD_BASE_URL for local/staging testing (e.g.
-// https://api.medi-trap.com); defaults to the real production API domain so a
-// missing/misconfigured env var can never silently produce a localhost link.
+// The address is RESET_PASSWORD_BASE_URL, else BACKEND_URL. Outside development
+// and tests there is no fallback: with neither set, no email is sent.
 function resetPasswordPageBaseUrl() {
-  const base = (
-    process.env.RESET_PASSWORD_BASE_URL ||
-    process.env.BACKEND_URL ||
-    `http://localhost:${process.env.PORT || 5002}`
-  ).replace(/\/+$/, "");
-  console.log("resetPasswordPageBaseUrl() result:", base);
-  return base;
+  return resetPageUrl();
 }
 
 const GENERIC_FORGOT_MESSAGE =
@@ -43,25 +40,25 @@ async function forgotPassword(req, res) {
         .json({ success: true, message: GENERIC_FORGOT_MESSAGE });
     }
 
+    const base = resetPasswordPageBaseUrl();
+    if (!base) {
+      console.error("forgotPassword: BACKEND_URL or RESET_PASSWORD_BASE_URL is not set; no reset email sent");
+      return res.status(200).json({ success: true, message: GENERIC_FORGOT_MESSAGE });
+    }
+
     // Instance method (shared across User/Stockist/Purchaser/Staff via the
     // passwordResetToken plugin): generates the raw token, stores only its
     // SHA-256 hash + a 15-minute expiry on the document.
     const token = found.account.generatePasswordResetToken();
     await found.account.save({ validateModifiedOnly: true });
 
-    const resetUrl = `${resetPasswordPageBaseUrl()}/reset-password/${token}`;
-    console.log("Generated reset URL:", resetUrl);
+    const resetUrl = `${base}/reset-password/${token}`;
 
     const { subject, html, text } = buildPasswordResetEmail({
       name: displayNameFor(found.account),
       resetUrl,
       expiryMinutes: RESET_TOKEN_TTL_MS / 60000,
     });
-
-    // Confirms the exact URL that made it into the email body — html/text
-    // both interpolate the same `resetUrl` closed over above, so this is
-    // provably the link the recipient will see, not a re-derived value.
-    console.log("About to call sendMail() with resetUrl:", resetUrl);
 
     try {
       await sendMail({
@@ -77,10 +74,10 @@ async function forgotPassword(req, res) {
       // diagnostics still go to the server log so a 535 (bad credentials) or
       // similar is immediately actionable from there.
       console.error("forgotPassword: sendMail failed:", {
-        message: mailErr && mailErr.message,
+        message: redact(mailErr && mailErr.message),
         code: mailErr && mailErr.code,
         responseCode: mailErr && mailErr.responseCode,
-        response: mailErr && mailErr.response,
+        response: redact(mailErr && mailErr.response),
         command: mailErr && mailErr.command,
       });
     }
@@ -89,7 +86,7 @@ async function forgotPassword(req, res) {
       .status(200)
       .json({ success: true, message: GENERIC_FORGOT_MESSAGE });
   } catch (err) {
-    console.error("forgotPassword error:", err && err.message);
+    console.error("forgotPassword error:", describeError(err));
     // Still return the generic response — no information leakage on error either.
     return res
       .status(200)
@@ -161,6 +158,8 @@ async function resetPasswordWithToken(req, res) {
 
     account.password = await bcrypt.hash(password, 12);
     account.clearPasswordResetToken();
+    bumpTokenVersion(account);
+    revokeStockistPaymentTokens(account);
     await account.save({ validateModifiedOnly: true });
 
     return res.json({
@@ -169,7 +168,7 @@ async function resetPasswordWithToken(req, res) {
         "Password reset successful. Please sign in with your new password.",
     });
   } catch (err) {
-    console.error("resetPasswordWithToken error:", err && err.message);
+    console.error("resetPasswordWithToken error:", describeError(err));
     return res
       .status(500)
       .json({ success: false, message: "Server error. Please try again." });
@@ -213,6 +212,8 @@ async function resetPassword(req, res) {
 
     user.password = await bcrypt.hash(newPassword, 12);
     user.clearPasswordResetToken();
+    bumpTokenVersion(user);
+    revokeStockistPaymentTokens(user);
     await user.save();
 
     return res.json({ success: true, message: "Password reset successful" });

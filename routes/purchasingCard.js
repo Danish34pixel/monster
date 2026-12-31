@@ -1,21 +1,62 @@
 const express = require("express");
+const { webAppUrl } = require("../config/urls");
 const router = express.Router();
 const mongoose = require("mongoose");
 const User = require("../models/User");
 const Stockist = require("../models/Stockist");
 const Purchaser = require("../models/Purchaser");
 const PurchaseCardRequest = require("../models/PurchaseCardRequest");
-const { authenticate } = require("../middleware/auth");
+const { authenticate, resolveSession } = require("../middleware/auth");
+const { recordApproval } = require("../services/purchasingApprovalService");
 const { sendMail } = require("../utils/mailer");
-const { verifyAccessToken } = require("../utils/tokenService");
+const { describeError } = require("../utils/safeLog");
+const { purchasingCardLimiter } = require("../middleware/rateLimiters");
+const escapeHtml = require("../utils/escapeHtml");
+
+// Every listed stockist is emailed, so the list is bounded.
+const MAX_CARD_STOCKISTS = 50;
 
 // In-memory SSE clients registry: stockistId -> array of response objects
 const sseClients = new Map();
 
+async function resolveTargetPurchaser(requester, claimedId) {
+  const own = {
+    name: requester.medicalName || requester.fullName || requester.name,
+    email: requester.email,
+  };
+  const claimed = claimedId ? String(claimedId) : null;
+  const denied = { status: 403, error: "You cannot request a card for that purchaser." };
+
+  if (requester.role === "purchaser") {
+    if (claimed && claimed !== String(requester._id)) return denied;
+    return { display: { ...own, purchaserId: requester._id, photo: requester.photo } };
+  }
+  if (!claimed) return { display: own };
+  if (!["admin", "user", "medical_owner"].includes(requester.role)) return denied;
+  if (!mongoose.Types.ObjectId.isValid(claimed)) {
+    return { status: 400, error: "Invalid purchaser id" };
+  }
+
+  const purchaser = await Purchaser.findById(claimed)
+    .select("fullName email photo createdBy")
+    .lean();
+  const isMine = purchaser && String(purchaser.createdBy) === String(requester._id);
+  if (!purchaser || (requester.role !== "admin" && !isMine)) return denied;
+
+  return {
+    display: {
+      name: purchaser.fullName,
+      email: purchaser.email,
+      purchaserId: purchaser._id,
+      photo: purchaser.photo,
+    },
+  };
+}
+
 // POST /api/purchasing-card/request
 // Body: { stockistIds: [id1, id2, id3] }
 // Creates a request, requires at least 3 stockists, notifies them by email
-router.post("/request", authenticate, async (req, res) => {
+router.post("/request", authenticate, purchasingCardLimiter, async (req, res) => {
   try {
     const requester = req.user;
     if (!requester)
@@ -26,10 +67,7 @@ router.post("/request", authenticate, async (req, res) => {
     const {
       stockistIds,
       purchaserId,
-      requester: requesterBody,
-      purchaserData,
     } = req.body || {};
-    // If purchaserId is provided, we store a display reference so stockists see the correct name
     if (!Array.isArray(stockistIds) || stockistIds.length < 3) {
       return res.status(400).json({
         success: false,
@@ -37,7 +75,13 @@ router.post("/request", authenticate, async (req, res) => {
       });
     }
 
-    const normalizedStockistIds = stockistIds.map(String);
+    const normalizedStockistIds = [...new Set(stockistIds.map(String))];
+    if (normalizedStockistIds.length > MAX_CARD_STOCKISTS) {
+      return res.status(400).json({
+        success: false,
+        message: `Please select at most ${MAX_CARD_STOCKISTS} stockists`,
+      });
+    }
     if (normalizedStockistIds.some((sid) => !mongoose.Types.ObjectId.isValid(sid))) {
       return res.status(400).json({
         success: false,
@@ -46,11 +90,22 @@ router.post("/request", authenticate, async (req, res) => {
     }
 
     // Validate stockists exist
-    const stockists = await Stockist.find({ _id: { $in: normalizedStockistIds } }).lean();
-    if (!stockists || stockists.length < 3) {
+    const stockists = await Stockist.find({
+      _id: { $in: normalizedStockistIds },
+      status: "approved",
+      approved: true,
+    }).lean();
+    if (stockists.length < 3 || stockists.length !== normalizedStockistIds.length) {
       return res
         .status(400)
         .json({ success: false, message: "Invalid stockist selection" });
+    }
+
+    // Which purchaser record the approval will mark, taken from the account
+    // or checked against it. Display details never come from the body.
+    const target = await resolveTargetPurchaser(requester, purchaserId);
+    if (target.error) {
+      return res.status(target.status).json({ success: false, message: target.error });
     }
 
     // Create request and generate per-stockist approval tokens
@@ -65,16 +120,7 @@ router.post("/request", authenticate, async (req, res) => {
       requester: requester._id,
       stockists: normalizedStockistIds,
       approvalTokens,
-      requesterDisplay: purchaserId
-        ? {
-            name: requesterBody?.fullName || undefined,
-            email: requesterBody?.email || undefined,
-            purchaserId,
-            photo: purchaserData?.photo || undefined,
-          }
-        : requesterBody
-        ? { name: requesterBody.fullName, email: requesterBody.email }
-        : undefined,
+      requesterDisplay: target.display,
     });
     await reqDoc.save();
 
@@ -118,21 +164,19 @@ router.post("/request", authenticate, async (req, res) => {
         const tokenObj = reqDoc.approvalTokens.find(
           (t) => String(t.stockist) === String(s._id)
         );
-        const approveLink = tokenObj
-          ? `${
-              process.env.FRONTEND_URL || "http://localhost:5173"
-            }/approve?token=${tokenObj.token}`
-          : `${process.env.FRONTEND_URL || "http://localhost:5173"}/`;
+        const webApp = webAppUrl();
+        const approveLink = webApp && (tokenObj ? `${webApp}/approve?token=${tokenObj.token}` : `${webApp}/`);
+        if (!webApp) console.error("Approval email sent without a link: FRONTEND_URL is not set");
 
         // fire-and-forget with explicit catch
         sendMail({
           to: s.email,
           subject: "Purchasing Card Approval Request",
-          html: `<p>Hello ${s.name || s.contactPerson || "Stockist"},</p>
+          html: `<p>Hello ${escapeHtml(s.name || s.contactPerson || "Stockist")},</p>
                   <p>${
-                    requester.medicalName || requester.fullName || requester.email
-                  } has requested a Purchasing Card and selected you as a verifier. You may approve the request by clicking the button below.</p>
-                  <p><a href="${approveLink}" style="display:inline-block;padding:10px 14px;background:#0ea5a4;color:white;border-radius:6px;text-decoration:none">Approve Request</a></p>
+                    escapeHtml(requester.medicalName || requester.fullName || requester.email)
+                  } has requested a Purchasing Card and selected you as a verifier. ${approveLink ? "You may approve the request by clicking the button below." : "Please sign in to Meditrap to review the request."}</p>
+                  ${approveLink ? `<p><a href="${approveLink}" style="display:inline-block;padding:10px 14px;background:#0ea5a4;color:white;border-radius:6px;text-decoration:none">Approve Request</a></p>` : ""}
                   <p>Request ID: ${reqDoc._id}</p>`,
         }).catch((mailErr) => {
           console.warn(
@@ -156,7 +200,7 @@ router.post("/request", authenticate, async (req, res) => {
       requestId: reqDoc._id,
     });
   } catch (err) {
-    console.error("Purchasing card request error:", err);
+    console.error("Purchasing card request error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to submit purchasing card request" });
   }
 });
@@ -166,16 +210,18 @@ router.post("/request", authenticate, async (req, res) => {
 router.get("/stream", async (req, res) => {
   try {
     const token = req.query.token;
-    if (!token) return res.status(401).send("Missing token");
-    let decoded;
+    if (!token || typeof token !== "string") return res.status(401).send("Missing token");
+    let session;
     try {
-      decoded = verifyAccessToken(token);
+      session = await resolveSession(token);
     } catch (e) {
       return res.status(401).send("Invalid token");
     }
+    if (session.failure || session.user.role !== "stockist") {
+      return res.status(401).send("Invalid token");
+    }
 
-    const stockistId = decoded.userId;
-    if (!stockistId) return res.status(401).send("Invalid token payload");
+    const stockistId = String(session.user._id);
 
     // Set SSE headers
     const origin = req.headers.origin;
@@ -200,6 +246,7 @@ router.get("/stream", async (req, res) => {
 
     // Register client
     const arr = sseClients.get(String(stockistId)) || [];
+    res.sessionToken = token;
     arr.push(res);
     sseClients.set(String(stockistId), arr);
 
@@ -219,18 +266,23 @@ router.get("/stream", async (req, res) => {
   }
 });
 
-// Helper: broadcast a new request doc to connected stockist clients
-const broadcastNewRequest = (reqDoc) => {
+// Helper: broadcast a new request doc to connected stockist clients. A stream
+// whose session has since ended is closed instead.
+const broadcastNewRequest = async (reqDoc) => {
   try {
     if (!reqDoc || !Array.isArray(reqDoc.stockists)) return;
     for (const sid of reqDoc.stockists) {
-      const clients = sseClients.get(String(sid)) || [];
-      for (const res of clients) {
+      for (const res of sseClients.get(String(sid)) || []) {
         try {
+          const session = await resolveSession(res.sessionToken);
+          if (session.failure) {
+            res.end();
+            continue;
+          }
           res.write(`event: newRequest\n`);
           res.write(`data: ${JSON.stringify(reqDoc)}\n\n`);
         } catch (e) {
-          // ignore write errors
+          res.end();
         }
       }
     }
@@ -243,25 +295,7 @@ const broadcastNewRequest = (reqDoc) => {
 router.get("/requests", authenticate, async (req, res) => {
   try {
     const user = req.user;
-    // Resolve stockist robustly: token may already have resolved a Stockist
-    // document or `req.user` may be a User that maps to a Stockist by email.
-    let stockist = null;
-    try {
-      if (user && user.role === "stockist") {
-        stockist = await Stockist.findById(user._id);
-      }
-      if (!stockist && user && user.email) {
-        stockist = await Stockist.findOne({
-          email: String(user.email).toLowerCase(),
-        });
-      }
-      if (!stockist && user && user._id) {
-        stockist = await Stockist.findById(user._id);
-      }
-    } catch (e) {
-      stockist = null;
-    }
-
+    const stockist = user && user.role === "stockist" ? user : null;
     if (!stockist)
       return res.status(403).json({
         success: false,
@@ -289,107 +323,36 @@ router.get("/requests", authenticate, async (req, res) => {
   }
 });
 
-// POST /api/purchasing-card/approve/:requestId - stockist approves the request
+// POST /api/purchasing-card/approve/:requestId - a listed stockist approves.
+// The caller is identified by the token alone; the body is ignored.
 router.post("/approve/:requestId", authenticate, async (req, res) => {
   try {
-    const user = req.user;
-    // Resolve stockist reliably like in the listing route
-    let stockist = null;
-    try {
-      if (user && user.role === "stockist") {
-        stockist = await Stockist.findById(user._id);
-      }
-      if (!stockist && user && user.email) {
-        stockist = await Stockist.findOne({
-          email: String(user.email).toLowerCase(),
-        });
-      }
-      if (!stockist && user && user._id) {
-        stockist = await Stockist.findById(user._id);
-      }
-    } catch (e) {
-      stockist = null;
-    }
-
-    if (!stockist)
+    if (req.user.role !== "stockist") {
       return res.status(403).json({
         success: false,
         message: "Only stockists can approve requests",
       });
-
+    }
     const { requestId } = req.params;
-    const reqDoc = await PurchaseCardRequest.findById(requestId);
-    if (!reqDoc)
-      return res
-        .status(404)
-        .json({ success: false, message: "Request not found" });
-    if (reqDoc.status !== "pending")
-      return res
-        .status(400)
-        .json({ success: false, message: "Request no longer pending" });
-
-    // If stockist already approved, ignore
-    if (
-      reqDoc.approvals.some((a) => String(a.stockist) === String(stockist._id))
-    ) {
-      return res.json({ success: true, message: "Already approved" });
+    if (!/^[a-f\d]{24}$/i.test(requestId)) {
+      return res.status(400).json({ success: false, message: "Invalid request id" });
     }
 
-    // Record approval
-    reqDoc.approvals.push({ stockist: stockist._id, approvedAt: new Date() });
-
-    // If approvals reach 3, mark approved and grant purchasing card to requester
-    if (reqDoc.approvals.length >= 3) {
-      reqDoc.status = "approved";
-      reqDoc.approvedAt = new Date();
-      await reqDoc.save();
-
-      // Grant card to User if linked
-      const userDoc = await User.findById(reqDoc.requester);
-      if (userDoc) {
-        userDoc.hasPurchasingCard = true;
-        userDoc.purchasingCardRequested = false;
-        await userDoc.save();
-      }
-
-      // Also mark the Purchaser document as approved if purchaserId is stored
-      try {
-        const pId = reqDoc.requesterDisplay && reqDoc.requesterDisplay.purchaserId;
-        if (pId) {
-          await Purchaser.findByIdAndUpdate(pId, { approved: true, verified: true });
-          console.debug("Purchaser approved:", pId);
-        }
-      } catch (e) {
-        console.warn("Could not mark Purchaser approved:", e && e.message);
-      }
-
-      console.debug("Request approved (threshold reached)", {
-        requestId: reqDoc._id,
-        approvals: reqDoc.approvals.length,
-      });
-
-      return res.json({
-        success: true,
-        message: "Request approved and purchaser granted",
-        approvals: reqDoc.approvals.length,
-      });
+    const { outcome, approvals } = await recordApproval(requestId, req.user._id);
+    if (outcome === "not_found") {
+      return res.status(404).json({ success: false, message: "Request not found" });
     }
-
-    await reqDoc.save();
-
-    console.debug("Approval recorded", {
-      requestId: reqDoc._id,
-      approvals: reqDoc.approvals.length,
-      stockist: stockist._id,
-    });
-
-    return res.json({
-      success: true,
-      message: "Approval recorded",
-      approvals: reqDoc.approvals.length,
-    });
+    if (outcome === "not_pending") {
+      return res.status(400).json({ success: false, message: "Request no longer pending" });
+    }
+    const messages = {
+      duplicate: "Already approved",
+      recorded: "Approval recorded",
+      approved: "Request approved and purchaser granted",
+    };
+    return res.json({ success: true, message: messages[outcome], approvals });
   } catch (err) {
-    console.error("Approve request error:", err);
+    console.error("Approve request error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to approve request" });
   }
 });
@@ -425,75 +388,119 @@ router.get("/status/:id", authenticate, async (req, res) => {
       },
     });
   } catch (err) {
-    console.error("PurchaseCard status error:", err);
+    console.error("PurchaseCard status error:", describeError(err));
     return res.status(500).json({ success: false, message: "Failed to fetch request status" });
   }
 });
 
-// GET /api/purchasing-card/approve-web?token=...  (public link clicked from email)
-router.get("/approve-web", async (req, res) => {
-  try {
-    const { token } = req.query || {};
-    if (!token) return res.status(400).send("Missing token");
+// ---------- Approval from the emailed link ----------
+// The email opens the website's /approve page. Nothing here changes on GET,
+// because mail scanners and link previews follow links. Approving needs a
+// signed-in, listed stockist and an explicit POST.
 
-    const reqDoc = await PurchaseCardRequest.findOne({
-      "approvalTokens.token": token,
-    });
-    if (!reqDoc)
-      return res.status(404).send("Request not found or token invalid");
-    if (reqDoc.status !== "pending")
-      return res.status(400).send("Request not pending");
+const EMAIL_TOKEN = /^[a-f0-9]{16,128}$/;
 
-    // Find the token entry
-    const tEntry = reqDoc.approvalTokens.find(
-      (t) => t.token === token && !t.used
-    );
-    if (!tEntry) return res.status(400).send("Token already used or invalid");
-
-    // mark token used
-    tEntry.used = true;
-    reqDoc.approvals.push({
-      stockist: tEntry.stockist,
-      approvedAt: new Date(),
-    });
-
-    // If approvals reach 3, mark approved and grant purchasing card
-    if (reqDoc.approvals.length >= 3) {
-      reqDoc.status = "approved";
-      reqDoc.approvedAt = new Date();
-      await reqDoc.save();
-
-      const userDoc = await User.findById(reqDoc.requester);
-      if (userDoc) {
-        userDoc.hasPurchasingCard = true;
-        userDoc.purchasingCardRequested = false;
-        await userDoc.save();
-      }
-
-      // Also mark the Purchaser document as approved if purchaserId is stored
-      try {
-        const pId = reqDoc.requesterDisplay && reqDoc.requesterDisplay.purchaserId;
-        if (pId) {
-          await Purchaser.findByIdAndUpdate(pId, { approved: true, verified: true });
-          console.debug("[email-approve] Purchaser approved:", pId);
-        }
-      } catch (e) {
-        console.warn("Could not mark Purchaser approved (email route):", e && e.message);
-      }
-
-      // Redirect to a small success page or simply send success
-      return res.send(
-        "Thank you — request approved and purchasing card granted."
-      );
-    }
-
-    await reqDoc.save();
-    return res.send("Thank you — your approval has been recorded.");
-  } catch (err) {
-    console.error("Approve-web error:", err);
-    return res.status(500).send("Server error");
+// GET /api/purchasing-card/approve-web?token=... - static page, no database access.
+router.get("/approve-web", (req, res) => {
+  const { token } = req.query || {};
+  if (typeof token !== "string" || !EMAIL_TOKEN.test(token)) {
+    return res.status(400).send("Invalid approval link");
   }
+  const base = webAppUrl();
+  const target = base && `${base}/approve?token=${token}`.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+  res.set("Cache-Control", "no-store");
+  res.set("Referrer-Policy", "no-referrer");
+  return res.type("html").send(`<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Purchasing card approval</title>
+<h1>Purchasing card approval</h1>
+<p>Nothing has been approved yet. Sign in as the invited stockist to review and confirm the request.</p>
+${target ? `<p><a href="${target}">Review request</a></p>` : ""}`);
 });
 
-// Ensure all routes are exported (status and approve-web must be included)
+// The signed-in stockist's own entry for an emailed token, or null. A token
+// that belongs to another stockist looks the same as one that does not exist.
+async function findEmailEntry(req) {
+  const { token } = req.body || {};
+  if (typeof token !== "string" || !EMAIL_TOKEN.test(token)) return null;
+  const doc = await PurchaseCardRequest.findOne({ "approvalTokens.token": token }).lean();
+  if (!doc) return null;
+  const mine = String(req.user._id);
+  const entry = doc.approvalTokens.find((t) => t.token === token);
+  const listed = (doc.stockists || []).some((s) => String(s) === mine);
+  if (!entry || String(entry.stockist) !== mine || !listed) return null;
+  const alreadyApproved = (doc.approvals || []).some((a) => String(a.stockist) === mine);
+  return { doc, entry, token, alreadyApproved };
+}
+
+const requireStockist = (req, res, next) =>
+  req.user.role === "stockist"
+    ? next()
+    : res.status(403).json({ success: false, message: "Only stockists can approve requests" });
+
+const emailRoute = (handler) => async (req, res) => {
+  try {
+    const found = await findEmailEntry(req);
+    if (!found) return res.status(404).json({ success: false, message: "Request not found" });
+    return await handler(req, res, found);
+  } catch (err) {
+    console.error("Email approval error:", describeError(err));
+    return res.status(500).json({ success: false, message: "Failed to process approval" });
+  }
+};
+
+// POST /api/purchasing-card/approve-email/preview  { token } - read only.
+router.post(
+  "/approve-email/preview",
+  authenticate,
+  requireStockist,
+  emailRoute(async (req, res, { doc, entry, alreadyApproved }) =>
+    res.json({
+      success: true,
+      data: {
+        requestId: doc._id,
+        requesterName: doc.requesterDisplay?.name || null,
+        requesterEmail: doc.requesterDisplay?.email || null,
+        status: doc.status,
+        alreadyApproved,
+        linkUsed: Boolean(entry.used),
+      },
+    }),
+  ),
+);
+
+// POST /api/purchasing-card/approve-email  { token } - the confirmation.
+router.post(
+  "/approve-email",
+  authenticate,
+  requireStockist,
+  emailRoute(async (req, res, { doc, entry, token, alreadyApproved }) => {
+    const used = () =>
+      res.status(400).json({ success: false, message: "This approval link has already been used" });
+    if (entry.used) return used();
+    if (alreadyApproved) return res.json({ success: true, message: "Already approved" });
+    if (doc.status !== "pending") {
+      return res.status(400).json({ success: false, message: "Request no longer pending" });
+    }
+
+    // Spend the link atomically, so parallel submissions act once.
+    const spent = await PurchaseCardRequest.findOneAndUpdate(
+      { _id: doc._id, status: "pending", approvalTokens: { $elemMatch: { token, used: false } } },
+      { $set: { "approvalTokens.$.used": true } },
+    );
+    if (!spent) return used();
+
+    const { outcome, approvals } = await recordApproval(doc._id, req.user._id);
+    if (outcome === "not_pending" || outcome === "not_found") {
+      return res.status(400).json({ success: false, message: "Request no longer pending" });
+    }
+    const messages = {
+      duplicate: "Already approved",
+      recorded: "Approval recorded",
+      approved: "Request approved and purchaser granted",
+    };
+    return res.json({ success: true, message: messages[outcome], approvals });
+  }),
+);
+
 module.exports = router;

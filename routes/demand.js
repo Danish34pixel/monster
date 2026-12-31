@@ -6,7 +6,9 @@ const SupplierDemand = require("../models/SupplierDemand");
 const DemandMessage = require("../models/DemandMessage");
 const Stockist = require("../models/Stockist");
 const User = require("../models/User");
-const { authenticate, optionalAuthenticate } = require("../middleware/auth");
+const { authenticate } = require("../middleware/auth");
+const { demandCreateLimiter, chatLimiter } = require("../middleware/rateLimiters");
+const { describeError } = require("../utils/safeLog");
 const { distributeDemand } = require("../services/demandDistributionService");
 const SYSTEM_MESSAGES = require("../config/demandSystemMessages");
 
@@ -27,6 +29,80 @@ async function assertDemandAccess(supplierDemand, demand, req) {
   return { isOwner, isAcceptor };
 }
 
+// Accounts that may create demands and read their own.
+const DEMAND_BUYER_ROLES = ["user", "medical_owner", "purchaser", "admin"];
+const MAX_ITEMS = 100;
+const MAX_QTY = 9999;
+const OBJECT_ID = /^[a-f\d]{24}$/i;
+
+const forbidden = (res, message = "Access denied.") =>
+  res.status(403).json({ success: false, message });
+const badRequest = (res, message) =>
+  res.status(400).json({ success: false, message });
+
+// The purchaser is always the authenticated account. A different identity in
+// the body is rejected (admins: ignored), never used.
+function requireDemandBuyer(req, res, next) {
+  if (!DEMAND_BUYER_ROLES.includes(req.user.role)) {
+    return forbidden(res, "Only medical owners and purchasers can create demands.");
+  }
+  const claimed = req.body && req.body.purchaserId;
+  if (claimed && String(claimed) !== uid(req.user) && req.user.role !== "admin") {
+    return forbidden(res, "You cannot create a demand for another account.");
+  }
+  return next();
+}
+
+const buyerName = (user) =>
+  user.medicalName || user.fullName || user.ownerName || user.name || null;
+
+// Validates client item lines. Blank names are skipped; a bad quantity or
+// medicine id rejects the request.
+async function parseItems(rawItems) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) {
+    return { error: "items array is required" };
+  }
+  if (rawItems.length > MAX_ITEMS) {
+    return { error: `A demand can have at most ${MAX_ITEMS} items` };
+  }
+
+  const items = [];
+  const seen = new Set();
+  for (const it of rawItems) {
+    const name = String(it && typeof it.name === "string" ? it.name : "").trim();
+    if (!name) continue;
+    if (name.length > 200) return { error: "Item name is too long" };
+
+    let qty = 1;
+    if (it.qty !== undefined && it.qty !== null && it.qty !== "") {
+      qty = Number(it.qty);
+      if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) {
+        return { error: `Quantity must be a whole number from 1 to ${MAX_QTY}` };
+      }
+    }
+
+    let medicineId;
+    if (it.medicineId !== undefined && it.medicineId !== null && it.medicineId !== "") {
+      if (!OBJECT_ID.test(String(it.medicineId))) return { error: "Invalid medicine id" };
+      medicineId = String(it.medicineId);
+    }
+
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push({ name, qty, medicineId });
+  }
+
+  if (items.length === 0) return { error: "At least one valid item name is required" };
+
+  const ids = [...new Set(items.map((it) => it.medicineId).filter(Boolean))];
+  if (ids.length > 0) {
+    const found = await Medicine.find({ _id: { $in: ids } }).select("_id").lean();
+    if (found.length !== ids.length) return { error: "Unknown medicine id" };
+  }
+  return { items };
+}
+
 /**
  * POST /api/demand/create
  * Body: { items: [{ name }], config?: { assignToAllSuppliers?: boolean } }
@@ -34,39 +110,11 @@ async function assertDemandAccess(supplierDemand, demand, req) {
  * Creates one original demand and auto-distributes item-wise demands to
  * available suppliers (stockists), based on item availability only.
  */
-router.post("/create", optionalAuthenticate, async (req, res) => {
+router.post("/create", authenticate, requireDemandBuyer, demandCreateLimiter, async (req, res) => {
   try {
     const body = req.body || {};
-    const rawItems = Array.isArray(body.items) ? body.items : [];
-
-    if (rawItems.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "items array is required",
-      });
-    }
-
-    const cleanedItems = [];
-    const seen = new Set();
-    for (const it of rawItems) {
-      const name = String(it && it.name ? it.name : "").trim();
-      const key = name.toLowerCase();
-      const qty = Math.max(1, parseInt(it && it.qty, 10) || 1);
-      const medicineId =
-        it && it.medicineId && String(it.medicineId).length === 24
-          ? it.medicineId
-          : undefined;
-      if (!name || seen.has(key)) continue;
-      seen.add(key);
-      cleanedItems.push({ name, qty, medicineId });
-    }
-
-    if (cleanedItems.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "At least one valid item name is required",
-      });
-    }
+    const { items: cleanedItems, error } = await parseItems(body.items);
+    if (error) return badRequest(res, error);
 
     const assignToAllSuppliers =
       body?.config?.assignToAllSuppliers !== undefined
@@ -78,13 +126,8 @@ router.post("/create", optionalAuthenticate, async (req, res) => {
       { assignToAllSuppliers }
     );
 
-    const purchaserId =
-      (req.user && (req.user._id || req.user.id) && String(req.user._id || req.user.id)) ||
-      (body.purchaserId ? String(body.purchaserId) : null);
-    const purchaserName =
-      (req.user && (req.user.fullName || req.user.medicalName || req.user.name || req.user.email)) ||
-      body.purchaserName ||
-      null;
+    const purchaserId = uid(req.user);
+    const purchaserName = buyerName(req.user);
 
     const originalDemand = await Demand.create({
       purchaserId,
@@ -132,18 +175,19 @@ router.post("/create", optionalAuthenticate, async (req, res) => {
         matchedItems: distribution.matchedItems,
         suppliersInvolved: distribution.suppliersInvolved,
         inventory: distribution.inventory, // Added inventory mapping to response
-        supplierDemands: await SupplierDemand.find({ originalDemandId: originalDemand._id }).populate('stockistId', 'name contactPerson phone contactNo address').then(res => res.map(d => ({
+        // Stockist ids only: contact details are not repeated here.
+        supplierDemands: createdSupplierDemands.map((d) => ({
           _id: d._id,
           stockistId: d.stockistId,
           items: d.items,
           status: d.status,
           originalDemandId: d.originalDemandId,
-        }))),
+        })),
         unfulfilledItems: distribution.unfulfilledItems,
       },
     });
   } catch (err) {
-    console.error("Demand create/distribute error:", err);
+    console.error("Demand create/distribute error:", describeError(err));
     return res.status(500).json({
       success: false,
       message: "Failed to create and distribute demand",
@@ -152,75 +196,56 @@ router.post("/create", optionalAuthenticate, async (req, res) => {
 });
 
 /**
- * POST /api/demand
- * Body: { purchaserId, purchaserName, lines: [{ name, qty }] }
+ * POST /api/demand   (legacy; current apps use /create)
+ * Body: { lines: [{ name, qty }], note? }
  *
- * Saves the demand to the DB. Each line is matched against the
- * Medicine collection (case-insensitive) and given a status.
+ * Records a demand for the authenticated account. Matching is done here;
+ * stockist assignments supplied by a client are refused.
  */
-router.post("/", async (req, res) => {
+router.post("/", authenticate, requireDemandBuyer, demandCreateLimiter, async (req, res) => {
   try {
-    const { purchaserId, purchaserName, lines, extendedLines, note } = req.body || {};
+    const { lines, extendedLines, note } = req.body || {};
+    const rawLines =
+      Array.isArray(extendedLines) && extendedLines.length > 0 ? extendedLines : lines;
 
-    let resolvedLines = [];
+    const assigns = (l) =>
+      Boolean(l) &&
+      ["assignedStockistId", "assignedStockistIds", "assignedStockistName", "assignedStockistNames"]
+        .some((key) => [].concat(l[key] || []).length > 0);
+    if (Array.isArray(rawLines) && rawLines.some(assigns)) {
+      return badRequest(res, "Stockist assignment is decided by the server.");
+    }
 
-    // If frontend provides exact extended lines with stockist groupings, use them
-    if (Array.isArray(extendedLines) && extendedLines.length > 0) {
-      resolvedLines = extendedLines.map(l => ({
-        name: l.name || "(blank)",
-        qty: Math.max(1, parseInt(l.qty, 10) || 1),
-        status: l.status || "unmatched",
-        matchedMedicineId: l.matchedMedicineId || null,
-        matchedMedicineName: l.matchedMedicineName || null,
-        assignedStockistIds: Array.isArray(l.assignedStockistIds)
-          ? l.assignedStockistIds
-          : l.assignedStockistId
-            ? [l.assignedStockistId]
-            : [],
-        assignedStockistNames: Array.isArray(l.assignedStockistNames)
-          ? l.assignedStockistNames
-          : l.assignedStockistName
-            ? [l.assignedStockistName]
-            : [],
-      }));
-    } else if (Array.isArray(lines) && lines.length > 0) {
-      // Fallback: standard lines
-      const allMedicines = await Medicine.find({ active: { $ne: false } })
-        .select("name genericName _id")
-        .lean();
+    const { items, error } = await parseItems(rawLines);
+    if (error) return badRequest(res, error);
 
-      resolvedLines = lines.map((l) => {
-        const nameRaw = (l.name || "").toString().trim();
-        const qty = Math.max(1, parseInt(l.qty, 10) || 1);
+    const allMedicines = await Medicine.find({ active: { $ne: false } })
+      .select("name genericName _id")
+      .lean();
 
-        if (!nameRaw) return { name: "(blank)", qty, status: "unmatched" };
+    const resolvedLines = items.map(({ name, qty }) => {
+      const q = name.toLowerCase();
+      const match =
+        allMedicines.find((m) => m.name.toLowerCase() === q) ||
+        allMedicines.find((m) => m.name.toLowerCase().includes(q)) ||
+        allMedicines.find((m) => q.includes(m.name.toLowerCase()));
 
-        const q = nameRaw.toLowerCase();
-        let match =
-          allMedicines.find((m) => m.name.toLowerCase() === q) ||
-          allMedicines.find((m) => m.name.toLowerCase().includes(q)) ||
-          allMedicines.find((m) => q.includes(m.name.toLowerCase()));
-
-        if (match) {
-          return {
-            name: nameRaw,
+      return match
+        ? {
+            name,
             qty,
             matchedMedicineId: match._id,
             matchedMedicineName: match.name,
             status: "matched",
-          };
-        }
-        return { name: nameRaw, qty, status: "unmatched" };
-      });
-    } else {
-      return res.status(400).json({ success: false, message: "lines or extendedLines required" });
-    }
+          }
+        : { name, qty, status: "unmatched" };
+    });
 
     const demand = new Demand({
-      purchaserId: purchaserId || null,
-      purchaserName: purchaserName || null,
+      purchaserId: uid(req.user),
+      purchaserName: buyerName(req.user),
       lines: resolvedLines,
-      note: note || null,
+      note: typeof note === "string" ? note : null,
     });
 
     await demand.save();
@@ -231,25 +256,47 @@ router.post("/", async (req, res) => {
       data: demand,
     });
   } catch (err) {
-    console.error("Demand POST error:", err);
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("Demand POST error:", describeError(err));
+    return res.status(500).json({ success: false, message: "Failed to record demand." });
   }
 });
 
 /**
- * GET /api/demand
- * - ?stockistId=X  -> demands actually sent to this stockist (SupplierDemand
- *   records with status other than "pending" — "pending" means the
- *   auto-distribution service found a candidate match but the medical owner
- *   has not clicked "Send" yet, so the stockist shouldn't see it).
- * - ?purchaserId=X or ?ownerId=X (alias) -> the medical owner's own demands,
- *   enriched with each per-stockist SupplierDemand's status.
+ * GET /api/demand  (authenticated)
+ * - stockist: only demands actually sent to them (status other than
+ *   "pending"); ?stockistId= may only be their own id.
+ * - medical owner / purchaser: only their own demands; ?ownerId= or
+ *   ?purchaserId= may only be their own id.
+ * - admin: may filter by any id, or list without a filter.
  */
-router.get("/", async (req, res) => {
+router.get("/", authenticate, async (req, res) => {
   try {
-    if (req.query.stockistId) {
+    const { stockistId, purchaserId, ownerId } = req.query;
+    const given = [stockistId, purchaserId, ownerId].filter((v) => v !== undefined);
+    if (given.some((v) => typeof v !== "string")) return badRequest(res, "Invalid filter.");
+
+    const me = uid(req.user);
+    const owners = [purchaserId, ownerId].filter(Boolean);
+    let supplierId = null;
+    let ownerFilter = {};
+
+    if (isStockist(req.user)) {
+      if (owners.length || (stockistId && stockistId !== me)) return forbidden(res);
+      supplierId = me;
+    } else if (req.user.role === "admin") {
+      if (stockistId && !OBJECT_ID.test(stockistId)) return badRequest(res, "Invalid filter.");
+      supplierId = stockistId || null;
+      if (owners.length) ownerFilter = { purchaserId: owners[0] };
+    } else if (DEMAND_BUYER_ROLES.includes(req.user.role)) {
+      if (stockistId || owners.some((id) => id !== me)) return forbidden(res);
+      ownerFilter = { purchaserId: me };
+    } else {
+      return forbidden(res);
+    }
+
+    if (supplierId) {
       const supplierDemands = await SupplierDemand.find({
-        stockistId: req.query.stockistId,
+        stockistId: supplierId,
         status: { $ne: "pending" },
       })
         .sort({ createdAt: -1 })
@@ -290,11 +337,13 @@ router.get("/", async (req, res) => {
       return res.json({ success: true, data });
     }
 
-    const purchaserId = req.query.purchaserId || req.query.ownerId;
-    const filter = {};
-    if (purchaserId) filter.purchaserId = purchaserId;
-
-    const demands = await Demand.find(filter).sort({ createdAt: -1 }).limit(50).lean();
+    // inventorySnapshot holds every matched stockist's phone number; no list
+    // view needs it.
+    const demands = await Demand.find(ownerFilter)
+      .select("-inventorySnapshot")
+      .sort({ createdAt: -1 })
+      .limit(50)
+      .lean();
 
     const data = await Promise.all(
       demands.map(async (d) => {
@@ -323,8 +372,8 @@ router.get("/", async (req, res) => {
 
     return res.json({ success: true, data });
   } catch (err) {
-    console.error("Demand GET error:", err);
-    return res.status(500).json({ success: false, message: err.message });
+    console.error("Demand GET error:", describeError(err));
+    return res.status(500).json({ success: false, message: "Failed to fetch demands." });
   }
 });
 
@@ -549,7 +598,7 @@ router.get("/:id/messages", authenticate, async (req, res) => {
 
 // ── Chat: post a message ──────────────────────────────────────────────────────
 
-router.post("/:id/messages", authenticate, async (req, res) => {
+router.post("/:id/messages", authenticate, chatLimiter, async (req, res) => {
   try {
     const supplierDemand = await SupplierDemand.findById(req.params.id).lean();
     if (!supplierDemand) {
@@ -573,6 +622,9 @@ router.post("/:id/messages", authenticate, async (req, res) => {
     const { text } = req.body || {};
     if (!text || !String(text).trim()) {
       return res.status(400).json({ success: false, message: "text is required." });
+    }
+    if (String(text).trim().length > 1000) {
+      return res.status(400).json({ success: false, message: "Message is too long (1000 characters at most)." });
     }
 
     const senderRole = isOwner ? "medical_owner" : "stockist";

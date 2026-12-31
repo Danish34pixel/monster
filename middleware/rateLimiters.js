@@ -48,7 +48,59 @@ const paymentLimiter = rateLimit({
   handler: jsonRateLimitHandler("Too many payment attempts. Please try again later."),
 });
 
+// Keyed by account (mount after `authenticate`).
+const demandCreateLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.DEMAND_RATE_LIMIT_MAX || 30),
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user._id || req.user.id),
+  handler: jsonRateLimitHandler("Too many demands created. Please try again later."),
+});
+
+// Keyed by account (mount after `authenticate`), so changing IP does not help.
+const passwordVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: Number(process.env.STOCKIST_PASSWORD_RATE_LIMIT_MAX || 10),
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user._id || req.user.id),
+  handler: jsonRateLimitHandler("Too many attempts. Please try again later."),
+});
+
+// Per account, for actions that create records other people receive.
+const perAccountLimiter = (envName, fallback, message) =>
+  rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: Number(process.env[envName] || fallback),
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: (req) => String(req.user._id || req.user.id),
+    handler: jsonRateLimitHandler(message),
+  });
+
+const purchasingCardLimiter = perAccountLimiter(
+  "PURCHASING_CARD_RATE_LIMIT_MAX",
+  5,
+  "Too many purchasing card requests. Please try again later.",
+);
+const urgentCreateLimiter = perAccountLimiter(
+  "URGENT_REQUEST_RATE_LIMIT_MAX",
+  30,
+  "Too many urgent requests. Please try again later.",
+);
+const chatLimiter = perAccountLimiter(
+  "CHAT_RATE_LIMIT_MAX",
+  200,
+  "Too many messages. Please slow down.",
+);
+
 module.exports = {
+  purchasingCardLimiter,
+  urgentCreateLimiter,
+  chatLimiter,
+  passwordVerifyLimiter,
+  demandCreateLimiter,
   authLimiter,
   passwordResetLimiter,
   refreshLimiter,

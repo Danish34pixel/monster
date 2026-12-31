@@ -1,11 +1,19 @@
 const crypto = require("crypto");
 const Razorpay = require("razorpay");
 const Stockist = require("../models/Stockist");
+const adjustments = require("../services/paymentAdjustmentService");
 const StockistRefund = require("../models/StockistRefund");
 const { logEvent } = require("../utils/eventLog");
 const {
   REGISTRATION_FEE_PAISE,
   MAINTENANCE_FEE_PAISE,
+  NEW_MAINTENANCE_FEE_PAISE,
+  maintenanceDate,
+  maintenanceDueDate,
+  isNewPolicy,
+  monthlyFeePaise,
+  creditSummary,
+  paymentsEnabled,
   GRACE_DAYS,
   firstMaintenanceDue,
   getBillingStart,
@@ -14,6 +22,8 @@ const {
   parseDate,
   getBillingState,
 } = require("../config/stockistBilling");
+const { settleCredit } = require("../services/stockistCreditService");
+const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
 
 const SUBSCRIPTION_LOCK_MS = 60 * 1000;
 const NOT_HANDLED = { handled: false };
@@ -29,6 +39,47 @@ const getRazorpay = () => {
   }
   return _razorpay;
 };
+
+// ----------------------------------------------------------------- plans
+
+// Previous-price subscribers keep RAZORPAY_STOCKIST_PLAN_ID; new-policy
+// stockists only ever get RAZORPAY_STOCKIST_NEW_PLAN_ID. "" = not usable.
+function planIdFor(s) {
+  const previous = process.env.RAZORPAY_STOCKIST_PLAN_ID || "";
+  if (!isNewPolicy(s)) return previous;
+  const next = process.env.RAZORPAY_STOCKIST_NEW_PLAN_ID || "";
+  return next !== previous ? next : "";
+}
+
+// Before anyone is subscribed to the new plan, Razorpay must confirm it really
+// is Rs.50 every month. Returns "ok", "unavailable" or "wrong".
+const confirmedPlans = new Set();
+async function checkNewPlan(planId) {
+  if (confirmedPlans.has(planId)) return "ok";
+  const r = await providerCall(() => getRazorpay().plans.fetch(planId));
+  if (!r.ok) return r.unavailable ? "unavailable" : "wrong";
+  const plan = r.value || {};
+  const item = plan.item || {};
+  const right =
+    plan.period === "monthly" && Number(plan.interval) === 1 &&
+    Number(item.amount) === NEW_MAINTENANCE_FEE_PAISE && String(item.currency).toUpperCase() === "INR";
+  if (!right) {
+    console.error("[stockist-payment] RAZORPAY_STOCKIST_NEW_PLAN_ID is not a monthly Rs.50 INR plan");
+    return "wrong";
+  }
+  confirmedPlans.add(planId);
+  return "ok";
+}
+
+// Razorpay start_at for the next subscription, or undefined to charge as soon
+// as it is authorised (only when the due date has passed).
+function startAtFor(s) {
+  if (!isNewPolicy(s)) return subscriptionStartAtSeconds(s.maintenanceNextDueDate);
+  const due = effectiveDueDate(maintenanceDueDate(s)).getTime();
+  const now = Date.now();
+  // A free period that ends within minutes is pushed later, never brought forward.
+  return due > now ? Math.ceil(Math.max(due, now + 15 * 60 * 1000) / 1000) : undefined;
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -68,17 +119,33 @@ const UNAVAILABLE = (res) =>
 
 function billingSummary(s) {
   const state = getBillingState(s);
+  const newPolicy = isNewPolicy(s);
+  const credit = creditSummary(s);
+  const registeredAt = parseDate(s.registrationPaidAt) || parseDate(s.createdAt);
+  const creditMonths = credit && credit.state !== "on_hold" ? credit.schedule.length : 0;
   return {
+    billingEnabled: paymentsEnabled(),
+    newPolicy,
     registrationFeeStatus: s.registrationFeeStatus,
     registrationFeeWaived: !!s.registrationFeeWaived,
-    registrationFee: REGISTRATION_FEE_PAISE / 100,
-    maintenanceFee: MAINTENANCE_FEE_PAISE / 100,
+    registrationFee: s.registrationFeeWaived ? 0 : REGISTRATION_FEE_PAISE / 100,
+    maintenanceFee: monthlyFeePaise(s) / 100,
+    // The free months end the day before this date.
+    freeUntil: newPolicy && registeredAt ? maintenanceDate(registeredAt) : null,
+    // First date money is actually collected (after the free months and credit).
+    firstPaymentDate: newPolicy && registeredAt ? maintenanceDate(registeredAt, creditMonths) : null,
+    credit: credit && {
+      state: credit.state,
+      total: credit.totalPaise / 100,
+      remaining: credit.remainingPaise / 100,
+      schedule: credit.schedule.map((e) => ({ date: e.date, amount: e.amountPaise / 100, applied: e.applied })),
+    },
     maintenanceRequired: !!s.maintenanceRequired,
     maintenanceAutopay: s.maintenanceAutopay || "none",
     // Authorization (maintenanceAutopay) and payment (lastMaintenancePaidAt /
     // maintenanceNextDueDate) are deliberately separate facts.
     lastMaintenancePaidAt: s.lastMaintenancePaidAt || null,
-    maintenanceNextDueDate: state.dueDate || s.maintenanceNextDueDate || null,
+    maintenanceNextDueDate: state.dueDate || maintenanceDueDate(s) || null,
     graceDays: GRACE_DAYS,
     registrationDue: state.registrationDue,
     inGrace: state.inGrace,
@@ -95,6 +162,14 @@ async function loadStockist(req, res) {
     return null;
   }
   return s;
+}
+
+// A declined stockist may still confirm money already paid, but cannot start a
+// new charge with a payment token issued before the decision.
+function refuseNewCharge(s, res) {
+  if (s.declined !== true && s.status !== "declined") return false;
+  res.status(403).json({ success: false, message: "Your registration was declined by admin." });
+  return true;
 }
 
 function knownOrderIds(s) {
@@ -143,7 +218,8 @@ function checkRegistrationPayment(payment, allowedOrderIds) {
 async function applyRegistrationPaid(stockistId, orderId, paymentId) {
   const now = new Date();
   const doc = await Stockist.findOneAndUpdate(
-    { _id: stockistId, registrationFeeStatus: "unpaid" },
+    // A refunded or disputed payment can never mark the fee paid again.
+    { _id: stockistId, registrationFeeStatus: "unpaid", withheldPaymentIds: { $ne: paymentId } },
     {
       $set: {
         registrationFeeStatus: "paid",
@@ -158,6 +234,7 @@ async function applyRegistrationPaid(stockistId, orderId, paymentId) {
   );
   if (doc) {
     logEvent(stockistId, "Stockist", "stockist_registration_paid", { orderId, paymentId });
+    await adjustments.syncAccess(paymentId);
   }
   return { applied: !!doc, doc };
 }
@@ -214,13 +291,13 @@ async function verifyInvoiceRelationship(payment, subscriptionId) {
  * from Razorpay (captured, correct amount/currency), mapped to a paid invoice
  * of the stockist's CURRENT subscription.
  */
-async function verifyMaintenanceCharge(subscriptionId, paymentId) {
+async function verifyMaintenanceCharge(subscriptionId, paymentId, feePaise) {
   const payRes = await providerCall(() => getRazorpay().payments.fetch(paymentId));
   if (!payRes.ok) return payRes.unavailable ? { unavailable: true } : { ok: false, reason: "payment_not_found" };
   const payment = payRes.value || {};
   if (payment.id !== paymentId) return { ok: false, reason: "payment_id_mismatch" };
   if (payment.status !== "captured") return { ok: false, reason: `payment_${payment.status || "unknown"}` };
-  if (Number(payment.amount) !== MAINTENANCE_FEE_PAISE) return { ok: false, reason: "amount_mismatch" };
+  if (Number(payment.amount) !== feePaise) return { ok: false, reason: "amount_mismatch" };
   if (String(payment.currency || "").toUpperCase() !== "INR") return { ok: false, reason: "currency_mismatch" };
 
   const rel = await verifyInvoiceRelationship(payment, subscriptionId);
@@ -228,7 +305,7 @@ async function verifyMaintenanceCharge(subscriptionId, paymentId) {
   const invoice = rel.invoice;
   if (invoice.status !== "paid") return { ok: false, reason: `invoice_${invoice.status || "unknown"}` };
   const invoiceAmount = invoice.amount_paid !== undefined && invoice.amount_paid !== null ? invoice.amount_paid : invoice.amount;
-  if (Number(invoiceAmount) !== MAINTENANCE_FEE_PAISE) return { ok: false, reason: "invoice_amount_mismatch" };
+  if (Number(invoiceAmount) !== feePaise) return { ok: false, reason: "invoice_amount_mismatch" };
   if (invoice.currency && String(invoice.currency).toUpperCase() !== "INR") return { ok: false, reason: "invoice_currency_mismatch" };
   return { ok: true, payment, invoice };
 }
@@ -424,9 +501,9 @@ async function finishCancellingOld(stockistId, { by } = {}) {
  * Returns { ok, already?, oldCancelled?, retryable?, unavailable?, reason? }.
  */
 async function finalizeReplacement(stockistId, newSubId, { by, via } = {}) {
-  const planId = process.env.RAZORPAY_STOCKIST_PLAN_ID;
   const s = await Stockist.findById(stockistId);
   if (!s) return { ok: false, reason: "stockist_not_found" };
+  const planId = planIdFor(s);
   const rep = s.maintenanceReplacement || {};
 
   if (s.maintenanceSubscriptionId === newSubId) {
@@ -544,7 +621,7 @@ async function replacementFlow(cur, planId, { by } = {}) {
   // paused / pending / halted / terminal states keep their existing handling.
   if (!REPLACEABLE_STATES.has(old.status) || !subscriptionChargesBeforeStart(old)) return { action: "not_needed" };
 
-  const startAt = subscriptionStartAtSeconds(cur.maintenanceNextDueDate);
+  const startAt = startAtFor(cur);
   const body = {
     plan_id: planId,
     total_count: Number(process.env.STOCKIST_SUBSCRIPTION_TOTAL_COUNT || 120),
@@ -586,11 +663,12 @@ async function replacementFlow(cur, planId, { by } = {}) {
 
 // Entry point for admins and scripts: starts a replacement under the stockist lock.
 async function startReplacement(stockistId, { by } = {}) {
-  const planId = process.env.RAZORPAY_STOCKIST_PLAN_ID;
-  if (!planId) return { action: "blocked", reason: "plan_not_configured" };
   const s = await Stockist.findById(stockistId);
   if (!s) return { action: "blocked", reason: "stockist_not_found" };
+  const planId = planIdFor(s);
+  if (!planId) return { action: "blocked", reason: "plan_not_configured" };
   if (!s.maintenanceRequired || s.registrationFeeStatus !== "paid") return { action: "not_needed", reason: "not_billed" };
+  if (isNewPolicy(s) && (await checkNewPlan(planId)) !== "ok") return { action: "blocked", reason: "plan_not_usable" };
   const r = await withSubscriptionLock(stockistId, (cur) => replacementFlow(cur, planId, { by }));
   if (!r.locked) return { action: "blocked", reason: "in_progress", retryable: true };
   return r.value;
@@ -613,8 +691,9 @@ async function finishPendingReplacements({ limit = 100 } = {}) {
 // GET /api/stockist-payment/status
 exports.getStatus = async (req, res) => {
   try {
-    const s = await loadStockist(req, res);
+    let s = await loadStockist(req, res);
     if (!s) return;
+    if (paymentsEnabled()) s = (await settleCredit(s, getRazorpay)).stockist;
     return res.json({ success: true, data: billingSummary(s) });
   } catch (err) {
     console.error("[stockist-payment] status error:", err.message);
@@ -622,11 +701,36 @@ exports.getStatus = async (req, res) => {
   }
 };
 
-// POST /api/stockist-payment/registration/order  (Rs.100, one-time)
+// GET /api/stockist/me/billing   (normal stockist login)
+exports.getMyBilling = async (req, res) => {
+  try {
+    if (!req.user || req.user.role !== "stockist") {
+      return res.status(403).json({ success: false, message: "Stockist access required." });
+    }
+    let s = await Stockist.findById(req.user._id);
+    if (!s) return res.status(404).json({ success: false, message: "Stockist not found" });
+    if (paymentsEnabled()) s = (await settleCredit(s, getRazorpay)).stockist;
+    const data = billingSummary(s);
+    const canSetUpAutopay =
+      data.billingEnabled && data.maintenanceRequired && s.registrationFeeStatus === "paid" &&
+      s.status === "approved" && data.maintenanceAutopay !== "authorized";
+    return res.json({
+      success: true,
+      data,
+      // Payment-only token so the stockist can set up auto-pay before it is due.
+      paymentToken: canSetUpAutopay ? issueStockistPaymentToken(s) : null,
+    });
+  } catch (err) {
+    console.error("[stockist-payment] my billing error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load billing status" });
+  }
+};
+
+// POST /api/stockist-payment/registration/order  (previous policy only)
 exports.createRegistrationOrder = async (req, res) => {
   try {
     const s = await loadStockist(req, res);
-    if (!s) return;
+    if (!s || refuseNewCharge(s, res)) return;
     if (s.registrationFeeStatus === "paid") {
       return res.status(400).json({ success: false, message: "Registration fee already paid" });
     }
@@ -654,7 +758,15 @@ exports.createRegistrationOrder = async (req, res) => {
         if (o.status === "paid") {
           const found = await findCapturedPaymentForOrder(o.id);
           if (!found.ok) return UNAVAILABLE(res);
-          if (found.payment) {
+          const withheld = Boolean(found.payment) && (s.withheldPaymentIds || []).includes(found.payment.id);
+          // Open dispute: wait for the outcome. Lost: fall through to a new order.
+          if (withheld && !(await adjustments.isLost(found.payment.id))) {
+            return res.status(403).json({
+              success: false,
+              message: "Your registration payment is under dispute. Please contact support.",
+            });
+          }
+          if (found.payment && !withheld) {
             await applyRegistrationPaid(s._id, o.id, found.payment.id);
             return res.json({ success: true, alreadyPaid: true, message: "Registration fee already received." });
           }
@@ -755,18 +867,28 @@ exports.createAutopaySubscription = async (req, res) => {
   let lockedId = null;
   let outcome = null;
   try {
-    const planId = process.env.RAZORPAY_STOCKIST_PLAN_ID;
-    if (!planId) {
-      console.error("[stockist-payment] RAZORPAY_STOCKIST_PLAN_ID is not configured");
-      return res.status(503).json({ success: false, message: "Auto-pay is not available right now" });
-    }
-    const s = await loadStockist(req, res);
-    if (!s) return;
+    let s = await loadStockist(req, res);
+    if (!s || refuseNewCharge(s, res)) return;
     if (!s.maintenanceRequired) {
       return res.status(400).json({ success: false, message: "Maintenance billing does not apply to this account" });
     }
     if (s.registrationFeeStatus !== "paid") {
       return res.status(400).json({ success: false, message: "Pay the registration fee first" });
+    }
+
+    // Record any credit first: it decides the price and the first charge date.
+    const settled = await settleCredit(s, getRazorpay);
+    if (settled.unavailable) return UNAVAILABLE(res);
+    s = settled.stockist;
+    const planId = planIdFor(s);
+    if (!planId) {
+      console.error("[stockist-payment] the Razorpay plan for this stockist is not configured");
+      return res.status(503).json({ success: false, message: "Auto-pay is not available right now" });
+    }
+    if (isNewPolicy(s)) {
+      const plan = await checkNewPlan(planId);
+      if (plan === "unavailable") return UNAVAILABLE(res);
+      if (plan !== "ok") return res.status(503).json({ success: false, message: "Auto-pay is not available right now" });
     }
 
     // Claim the right to create a subscription. Concurrent/rapid requests for
@@ -803,7 +925,7 @@ exports.createAutopaySubscription = async (req, res) => {
           reused,
           subscriptionId: sub.id,
           keyId: process.env.RAZORPAY_KEY_ID,
-          amount: MAINTENANCE_FEE_PAISE,
+          amount: monthlyFeePaise(cur),
           startsAt: startAt,
           name: cur.name,
           email: cur.email,
@@ -876,8 +998,8 @@ exports.createAutopaySubscription = async (req, res) => {
       };
       // The first charge is on the due date, never earlier than the billing
       // start (a stored date before it counts as the billing start). Only when
-      // that date has already passed is the first Rs.100 charged immediately.
-      const startAtSeconds = subscriptionStartAtSeconds(cur.maintenanceNextDueDate);
+      // that date has already passed is the first month charged immediately.
+      const startAtSeconds = startAtFor(cur);
       if (startAtSeconds) body.start_at = startAtSeconds;
 
       const made = await providerCall(() => getRazorpay().subscriptions.create(body));
@@ -960,11 +1082,11 @@ exports.verifyAutopay = async (req, res) => {
       return res.status(400).json({ success: false, message: "Payment verification failed" });
     }
     const sub = subRes.value || {};
-    const planId = process.env.RAZORPAY_STOCKIST_PLAN_ID;
+    const planId = planIdFor(s);
     const ownedByUs =
       sub.id === razorpay_subscription_id &&
       sub.notes && String(sub.notes.stockistId) === String(s._id) &&
-      (!planId || sub.plan_id === planId);
+      (planId ? sub.plan_id === planId : !isNewPolicy(s));
     if (!ownedByUs) {
       logEvent(s._id, "Stockist", "payment_failed", { reason: "subscription_mismatch", subscriptionId: razorpay_subscription_id });
       return res.status(400).json({ success: false, message: "Subscription does not match this account" });
@@ -1102,7 +1224,7 @@ async function reconcileStaleCharge(stockist, staleSub, paymentId) {
   // be refunded just because the event was redelivered after a replacement.
   if ((stockist.maintenancePaymentIds || []).includes(paymentId)) return;
 
-  const v = await verifyMaintenanceCharge(staleSub.id, paymentId);
+  const v = await verifyMaintenanceCharge(staleSub.id, paymentId, monthlyFeePaise(stockist));
   if (v.unavailable) throw new Error("Razorpay lookup failed"); // 5xx => Razorpay retries the webhook
 
   const base = {
@@ -1157,24 +1279,29 @@ async function handleRefundEvent(event) {
   });
   if (!rec) return NOT_HANDLED; // someone else's refund
 
-  const type = event.event;
-  const status = mapRefundStatus(refund.status);
+  const listed = await providerCall(() => getRazorpay().payments.fetchMultipleRefund(rec.paymentId));
+  if (!listed.ok && listed.unavailable) throw new Error("Razorpay lookup failed");
+  const live = listed.ok && ((listed.value && listed.value.items) || []).find((r) => r.id === refund.id);
+  if (!live) return ACK; // nothing Razorpay can confirm; the sweep reconciles the row
 
-  if (type === "refund.processed" || (type !== "refund.failed" && status === "processed")) {
+  const type = event.event;
+  const status = mapRefundStatus(live.status);
+
+  if (status === "processed") {
     const done = await StockistRefund.findOneAndUpdate(
       { _id: rec._id, status: { $ne: "processed" } },
-      { $set: { status: "processed", razorpayRefundId: refund.id, razorpayRefundStatus: refund.status, lastError: null } },
+      { $set: { status: "processed", razorpayRefundId: refund.id, razorpayRefundStatus: live.status, lastError: null } },
       { new: true },
     );
     if (done) logEvent(rec.stockistId, "Stockist", "stockist_refund_processed", { paymentId: rec.paymentId, refundId: refund.id });
-  } else if (type === "refund.failed" || status === "failed") {
+  } else if (status === "failed") {
     const done = await StockistRefund.findOneAndUpdate(
       { _id: rec._id, status: { $nin: ["processed", "failed"] } },
       {
         $set: {
           status: "failed",
           razorpayRefundId: refund.id,
-          razorpayRefundStatus: refund.status,
+          razorpayRefundStatus: live.status,
           lastError: "Razorpay reported this refund as failed. Common causes: insufficient settlement balance or a bank rejection. See the Razorpay dashboard, then retry manually.",
         },
       },
@@ -1185,7 +1312,7 @@ async function handleRefundEvent(event) {
     // Record the id if we do not have it yet; never regress a final state.
     await StockistRefund.updateOne(
       { _id: rec._id, status: "pending", razorpayRefundId: null },
-      { $set: { razorpayRefundId: refund.id, razorpayRefundStatus: refund.status } },
+      { $set: { razorpayRefundId: refund.id, razorpayRefundStatus: live.status } },
     );
   }
   // refund.speed_changed and anything else: acknowledged, nothing to change.
@@ -1480,9 +1607,20 @@ async function handleRegistrationEvent(event) {
   }
   const allowed = knownOrderIds(s);
 
-  let pay = payment;
-  if (!pay || pay.order_id !== orderId) {
-    // order.paid payloads normally embed the payment; otherwise ask Razorpay.
+  // The body only says which payment to look at: its order, amount, currency and
+  // status are read from Razorpay.
+  let pay;
+  if (payment && payment.id) {
+    const fetched = await providerCall(() => getRazorpay().payments.fetch(payment.id));
+    if (!fetched.ok) {
+      if (fetched.unavailable) throw new Error("Razorpay lookup failed");
+      return reject("Payment could not be verified with Razorpay.");
+    }
+    pay = fetched.value;
+    if (!pay || pay.id !== payment.id || pay.order_id !== orderId) {
+      return reject("Payment does not belong to this order.");
+    }
+  } else {
     const found = await findCapturedPaymentForOrder(orderId);
     if (!found.ok) throw new Error("Razorpay lookup failed"); // non-2xx => Razorpay retries
     pay = found.payment;
@@ -1498,6 +1636,28 @@ async function handleRegistrationEvent(event) {
   await applyRegistrationPaid(s._id, orderId, pay.id);
   return ACK;
 }
+
+// What Razorpay says about one of this stockist's subscriptions right now, or
+// null if it cannot vouch for it. A webhook is only a prompt to look.
+async function liveSubscription(stockist, subscriptionId) {
+  const r = await providerCall(() => getRazorpay().subscriptions.fetch(subscriptionId));
+  if (!r.ok) {
+    if (r.unavailable) throw new Error("Razorpay lookup failed"); // 5xx => Razorpay retries
+    return null;
+  }
+  const live = r.value;
+  if (!live || live.id !== subscriptionId) return null;
+  if (live.notes && live.notes.stockistId && String(live.notes.stockistId) !== String(stockist._id)) return null;
+  return live;
+}
+const unverifiedSubscription = () => reject("Subscription could not be verified with Razorpay.");
+
+// Events that only report a change of state.
+const STATE_EVENTS = new Set(
+  ["authenticated", "activated", "paused", "resumed", "pending", "halted", "cancelled", "completed", "expired"].map(
+    (name) => `subscription.${name}`,
+  ),
+);
 
 async function handleSubscriptionEvent(event) {
   const type = event.event;
@@ -1524,7 +1684,11 @@ async function handleSubscriptionEvent(event) {
       if (f.ok) s = (await Stockist.findById(s._id)) || s; // now current: process the charge below
       // not finalised + charged => falls to the stale-charge path (verified, refunded if captured)
     } else if (type === "subscription.cancelled" || type === "subscription.completed" || type === "subscription.halted" || type === "subscription.expired") {
-      await markReplacementFailed(s._id, sub.id, `replacement_${type.replace("subscription.", "")}`, "webhook");
+      const live = await liveSubscription(s, sub.id);
+      if (!live) return unverifiedSubscription();
+      if (DEAD_REPLACEMENT_STATES.has(live.status)) {
+        await markReplacementFailed(s._id, sub.id, `replacement_${live.status}`, "webhook");
+      }
       return ACK;
     } else {
       return ACK;
@@ -1547,19 +1711,30 @@ async function handleSubscriptionEvent(event) {
     return { handled: true, ok: true, stale: true };
   }
 
-  switch (type) {
-    case "subscription.authenticated":
-    case "subscription.activated":
-      await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceAutopay: "authorized" } });
-      return ACK;
+  if (STATE_EVENTS.has(type)) {
+    const live = await liveSubscription(s, sub.id);
+    if (!live) return unverifiedSubscription();
+    const actual = AUTOPAY_STATE[live.status];
+    if (!actual) return ACK;
+    await Stockist.updateOne({ _id: s._id, maintenanceSubscriptionId: sub.id }, { $set: { maintenanceAutopay: actual } });
+    if (type === "subscription.paused" && actual === "paused") {
+      logEvent(s._id, "Stockist", "stockist_autopay_paused", { subscriptionId: sub.id });
+    } else if (type === "subscription.resumed" && actual === "authorized") {
+      logEvent(s._id, "Stockist", "stockist_autopay_resumed", { subscriptionId: sub.id, via: "webhook" });
+    } else if ((type === "subscription.pending" || type === "subscription.halted") && (actual === "pending" || actual === "halted")) {
+      logEvent(s._id, "Stockist", "stockist_maintenance_failed", { subscriptionId: sub.id, event: type });
+    }
+    return ACK;
+  }
 
+  switch (type) {
     case "subscription.charged": {
       const claimed = event?.payload?.payment?.entity;
       if (!claimed || !claimed.id) return reject("Charge event has no payment.");
 
       // Never trust the payload alone: re-verify against Razorpay (payment ->
       // invoice -> this stockist's current subscription).
-      const verified = await verifyMaintenanceCharge(s.maintenanceSubscriptionId, claimed.id);
+      const verified = await verifyMaintenanceCharge(s.maintenanceSubscriptionId, claimed.id, monthlyFeePaise(s));
       if (verified.unavailable) throw new Error("Razorpay lookup failed"); // 5xx => Razorpay retries
       if (!verified.ok) {
         logEvent(s._id, "Stockist", "payment_failed", { reason: verified.reason, paymentId: claimed.id, subscriptionId: sub.id, via: "webhook" });
@@ -1570,57 +1745,51 @@ async function handleSubscriptionEvent(event) {
       // Nothing is due before the billing start. A charge captured earlier (e.g. an
       // old subscription that was dated too early) never counts as maintenance paid:
       // it is audited and the verified capture goes through the stale-charge refund path.
-      const chargedAtMs = (Number(pay.created_at) || Number(event.created_at) || 0) * 1000 || Date.now();
-      if (chargedAtMs < getBillingStart().getTime()) {
+      const chargedAtMs = (Number(pay.created_at) || 0) * 1000 || Date.now();
+      // For a new-policy stockist that includes the whole free period.
+      const earliestMs = isNewPolicy(s) && s.registrationPaidAt
+        ? maintenanceDate(s.registrationPaidAt).getTime()
+        : getBillingStart().getTime();
+      if (chargedAtMs < earliestMs) {
         logEvent(s._id, "Stockist", "stockist_early_charge", { paymentId: pay.id, subscriptionId: sub.id, chargedAt: new Date(chargedAtMs) });
         await reconcileStaleCharge(s, sub, pay.id);
         return { handled: true, ok: true, early: true };
       }
 
-      // current_end = end of the period this charge paid for (absolute date).
-      const paidThrough = sub.current_end ? parseDate(sub.current_end * 1000) : null;
+      // End of the period this charge paid for, as Razorpay reports it: the
+      // invoice's own period, else the subscription's current period unless a
+      // later charge is already failing.
+      let periodEnd = Number(verified.invoice.billing_end) || 0;
+      if (!periodEnd) {
+        const live = await liveSubscription(s, sub.id);
+        if (live && live.status !== "pending" && live.status !== "halted") periodEnd = Number(live.current_end) || 0;
+      }
+      const paidThrough = periodEnd ? parseDate(periodEnd * 1000) : null;
       if (!paidThrough) return reject("Charge event has no valid billing period.");
 
       // Atomic + idempotent: applied only if this payment id was not seen,
       // and $max means the due date can only move forward, never twice.
       const now = new Date();
+      const previousDue = s.maintenanceNextDueDate ? new Date(s.maintenanceNextDueDate).getTime() : null;
+      const grantedMs = previousDue
+        ? Math.max(0, paidThrough.getTime() - previousDue)
+        : paidThrough.getTime() - (pay.created_at ? pay.created_at * 1000 : now.getTime());
       const doc = await Stockist.findOneAndUpdate(
         { _id: s._id, maintenanceSubscriptionId: sub.id, maintenancePaymentIds: { $ne: pay.id } },
         {
-          $push: { maintenancePaymentIds: { $each: [pay.id], $slice: -24 } },
+          $push: {
+            maintenancePaymentIds: { $each: [pay.id], $slice: -24 },
+            maintenanceCharges: { $each: [{ paymentId: pay.id, grantedMs }], $slice: -24 },
+          },
           $max: { maintenanceNextDueDate: paidThrough },
           $set: { maintenanceAutopay: "authorized", lastMaintenancePaymentId: pay.id, lastMaintenancePaidAt: now },
         },
         { new: true },
       );
       if (doc) logEvent(s._id, "Stockist", "stockist_maintenance_charged", { paymentId: pay.id, invoiceId: verified.invoice.id, paidThrough });
+      await adjustments.syncAccess(pay.id); // a dispute may have arrived first
       return ACK;
     }
-
-    case "subscription.paused":
-      await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceAutopay: "paused" } });
-      logEvent(s._id, "Stockist", "stockist_autopay_paused", { subscriptionId: sub.id });
-      return ACK;
-
-    case "subscription.resumed":
-      await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceAutopay: "authorized" } });
-      logEvent(s._id, "Stockist", "stockist_autopay_resumed", { subscriptionId: sub.id, via: "webhook" });
-      return ACK;
-
-    case "subscription.pending":
-      await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceAutopay: "pending" } });
-      logEvent(s._id, "Stockist", "stockist_maintenance_failed", { subscriptionId: sub.id, event: type });
-      return ACK;
-
-    case "subscription.halted":
-      await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceAutopay: "halted" } });
-      logEvent(s._id, "Stockist", "stockist_maintenance_failed", { subscriptionId: sub.id, event: type });
-      return ACK;
-
-    case "subscription.cancelled":
-    case "subscription.completed":
-      await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceAutopay: "cancelled" } });
-      return ACK;
 
     default:
       return ACK;

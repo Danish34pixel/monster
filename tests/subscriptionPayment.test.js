@@ -26,6 +26,11 @@ stub("models/Purchaser.js", makeModel("Purchaser"));
 const fakes = require("./helpers/paymentFakes");
 const PaymentModel = fakes.makePaymentModel();
 stub("models/Payment.js", PaymentModel);
+// Refund and dispute handling is covered against a real database.
+stub("services/paymentAdjustmentService.js", {
+  isAdjustmentEvent: () => false,
+  async syncAccess() {},
+});
 stub("utils/eventLog.js", { logEvent() {} });
 stub("controllers/stockistPaymentController.js", { handleWebhookEvent: async () => ({ handled: false }) });
 require.cache[require.resolve("razorpay")] = {

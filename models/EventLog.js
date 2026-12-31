@@ -33,6 +33,8 @@ const eventLogSchema = new mongoose.Schema(
         "stockist_replacement_completed",
         "stockist_replacement_failed",
         "stockist_early_charge",
+        "payment_access_withheld",
+        "payment_access_restored",
       ],
       required: true,
     },

@@ -35,6 +35,8 @@ function renderStockistCheckoutPage(nonce) {
   var rows = document.getElementById("rows");
   var go = document.getElementById("go");
 
+  // Indian calendar date, whatever the device's time zone.
+  function day(v, offset) { return new Date(new Date(v).getTime() + (offset || 0) * 86400000).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Kolkata" }); }
   function say(t, cls) { msg.textContent = t; msg.className = cls || ""; }
   function row(a, b) { var d = document.createElement("div"); d.className = "row"; var x = document.createElement("span"); x.textContent = a; var y = document.createElement("strong"); y.textContent = b; d.appendChild(x); d.appendChild(y); rows.appendChild(d); }
 
@@ -97,9 +99,16 @@ function renderStockistCheckoutPage(nonce) {
     rows.innerHTML = "";
     call("GET", "/status").then(function (r) {
       var s = r.data;
-      row("Registration fee", s.registrationFeeStatus === "paid" ? "Paid" : "\\u20B9" + s.registrationFee);
+      row("Registration fee", s.registrationFee === 0 ? "FREE" : s.registrationFeeStatus === "paid" ? "Paid" : "\\u20B9" + s.registrationFee);
+      if (s.freeUntil && new Date(s.freeUntil) > new Date()) row("Free maintenance until", day(s.freeUntil, -1));
       row("Monthly maintenance", "\\u20B9" + s.maintenanceFee + " / month");
-      if (s.maintenanceNextDueDate) row("Next due", new Date(s.maintenanceNextDueDate).toLocaleDateString());
+      if (s.credit) {
+        row("Registration credit left", "\\u20B9" + s.credit.remaining + " of \\u20B9" + s.credit.total);
+        s.credit.schedule.forEach(function (e) { row("\\u20B9" + e.amount + " from credit", day(e.date) + (e.applied ? " (used)" : "")); });
+        if (s.credit.state === "on_hold") row("Credit status", "On hold, contact support");
+      }
+      if (s.newPolicy && !s.lastMaintenancePaidAt && s.firstPaymentDate) row("First payment", day(s.firstPaymentDate));
+      else if (s.maintenanceNextDueDate) row("Next due", day(s.maintenanceNextDueDate));
 
       var needReg = s.registrationFeeStatus !== "paid";
       if (s.maintenanceRequired && !needReg && s.maintenanceAutopay === "paused") {
@@ -117,7 +126,7 @@ function renderStockistCheckoutPage(nonce) {
       if (!needReg && !needAuto) { finish(s); return; }
 
       say(needReg
-        ? "Pay the one-time registration fee, then enable monthly auto-pay. Maintenance charges start one month after registration."
+        ? "Pay the one-time registration fee, then enable monthly auto-pay. Nothing is charged during your free months."
         : (s.blocked || s.inGrace ? "Your monthly maintenance is overdue. Pay now to continue." : "Enable monthly auto-pay to avoid interruptions."));
       go.textContent = needReg ? "Pay \\u20B9" + s.registrationFee + " & continue" : "Set up auto-pay (\\u20B9" + s.maintenanceFee + "/month)";
       go.style.display = "block"; go.disabled = false;

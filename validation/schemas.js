@@ -101,12 +101,22 @@ const stockistReferenceSchema = z.union([
     }),
 ]);
 
+// Zod 3 validates every element even when the list is too long, so length is
+// rejected BEFORE the elements are looked at (GHSA-mrhx-c7xc-m3w5).
+const MAX_LIST_ITEMS = 1000;
+const boundedArray = (item) =>
+  z
+    .custom((value) => !Array.isArray(value) || value.length <= MAX_LIST_ITEMS, {
+      message: `At most ${MAX_LIST_ITEMS} items are allowed`,
+    })
+    .pipe(z.array(item));
+
 const companyCreateSchema = z.object({
   name: z.string().trim().min(2).max(120),
   description: z.string().trim().max(500).optional(),
   active: z.boolean().optional(),
-  stockists: z.array(stockistReferenceSchema).optional(),
-  stockistNames: z.array(z.string()).optional(),
+  stockists: boundedArray(stockistReferenceSchema).optional(),
+  stockistNames: boundedArray(z.string()).optional(),
 });
 
 const companyReferenceSchema = z.union([
@@ -137,8 +147,8 @@ const medicineCreateSchema = z.object({
   }, z.number().nonnegative().optional()),
   category: z.string().trim().max(120).optional(),
   company: companyReferenceSchema.optional(),
-  stockists: z.array(stockistReferenceSchema).optional(),
-  stockistIds: z.array(stockistReferenceSchema).optional(),
+  stockists: boundedArray(stockistReferenceSchema).optional(),
+  stockistIds: boundedArray(stockistReferenceSchema).optional(),
 });
 
 const stockistCreateSchema = z.object({

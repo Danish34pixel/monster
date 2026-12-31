@@ -4,6 +4,9 @@
 // validates the token, and updates the password itself. No React/Expo web
 // deployment required for this flow anymore.
 const bcrypt = require("bcryptjs");
+const { bumpTokenVersion } = require("../services/sessionService");
+const { revokeStockistPaymentTokens } = require("../utils/stockistPaymentToken");
+const { describeError } = require("../utils/safeLog");
 const { hashToken } = require("../utils/passwordResetToken");
 const { checkResetToken, findAccountByResetToken, timingSafeStringsEqual } = require("../services/passwordResetService");
 const { resetPasswordTokenBodySchema } = require("../validation/schemas");
@@ -34,7 +37,7 @@ async function renderResetPasswordPage(req, res) {
 
     return sendHtml(res, 200, renderResetFormPage({ token }));
   } catch (err) {
-    console.error("renderResetPasswordPage error:", err && err.message);
+    console.error("renderResetPasswordPage error:", describeError(err));
     return sendHtml(res, 500, renderTokenErrorPage("invalid"));
   }
 }
@@ -90,11 +93,13 @@ async function submitResetPasswordPage(req, res) {
 
     account.password = await bcrypt.hash(password, 12);
     account.clearPasswordResetToken();
+    bumpTokenVersion(account);
+    revokeStockistPaymentTokens(account);
     await account.save({ validateModifiedOnly: true });
 
     return sendHtml(res, 200, renderSuccessPage());
   } catch (err) {
-    console.error("submitResetPasswordPage error:", err && err.message);
+    console.error("submitResetPasswordPage error:", describeError(err));
     return sendHtml(res, 500, renderTokenErrorPage("invalid"));
   }
 }

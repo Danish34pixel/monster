@@ -18,7 +18,8 @@ if (connection) {
         const { to, subject, html, text, from } = job.data;
         try {
           const result = await sendMail({ to, subject, html, text, from });
-          if (result && result.previewUrl)
+          // Preview links expose message content (including reset links).
+          if (result && result.previewUrl && process.env.NODE_ENV === "development")
             console.log("Email preview URL:", result.previewUrl);
           return { ok: true };
         } catch (err) {
@@ -57,7 +58,8 @@ if (!workerExport) {
     const { to, subject, html, text, from } = job.data || {};
     try {
       const result = await sendMail({ to, subject, html, text, from });
-      if (result && result.previewUrl)
+      // Preview links expose message content (including reset links).
+      if (result && result.previewUrl && process.env.NODE_ENV === "development")
         console.log("Email preview URL:", result.previewUrl);
       // simulate BullMQ successful return
       return { ok: true };

@@ -3,24 +3,28 @@ const express = require("express");
 const { renderStockistCheckoutPage } = require("../utils/stockistCheckoutPage");
 const { authenticate, isAdmin } = require("../middleware/auth");
 const { paymentLimiter } = require("../middleware/rateLimiters");
-const { verifyStockistPaymentToken } = require("../utils/stockistPaymentToken");
+const { verifyStockistPaymentToken, isStockistPaymentTokenCurrent } = require("../utils/stockistPaymentToken");
 const c = require("../controllers/stockistPaymentController");
 
 const router = express.Router();
 
 // Accepts ONLY the payment-purpose token issued at registration / by a
 // blocked login. It is not a login token.
-function requireStockistPaymentToken(req, res, next) {
+async function requireStockistPaymentToken(req, res, next) {
+  const expired = () =>
+    res.status(401).json({ success: false, message: "Payment session expired. Please log in again." });
   try {
     const h = req.headers.authorization || "";
     if (!h.startsWith("Bearer ")) {
       return res.status(401).json({ success: false, message: "Payment session missing." });
     }
     req.stockistPayment = verifyStockistPaymentToken(h.slice(7));
-    return next();
   } catch (err) {
-    return res.status(401).json({ success: false, message: "Payment session expired. Please log in again." });
+    return expired();
   }
+  // A lookup failure goes to the error handler (500), not "expired".
+  if (!(await isStockistPaymentTokenCurrent(req.stockistPayment))) return expired();
+  return next();
 }
 
 // Public hosted checkout page (HTML). The token lives in the URL #fragment and

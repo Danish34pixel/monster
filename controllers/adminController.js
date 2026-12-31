@@ -1,4 +1,5 @@
 const User = require("../models/User");
+const { bumpTokenVersion } = require("../services/sessionService");
 const Purchaser = require("../models/Purchaser");
 const EventLog = require("../models/EventLog");
 const { logEvent } = require("../utils/eventLog");
@@ -56,6 +57,8 @@ exports.verifyUser = async (req, res) => {
 
     doc.accountStatus = "active";
     doc.approved = true;
+    doc.declined = false; // re-verifying lifts an earlier rejection
+    doc.statusBeforeRejection = undefined;
     doc.verifiedAt = new Date();
     doc.verifiedBy = req.user._id;
     await doc.save();
@@ -81,8 +84,10 @@ exports.rejectUser = async (req, res) => {
     const doc = await Collection.findById(id);
     if (!doc) return res.status(404).json({ success: false, message: "User not found" });
 
+    if (doc.accountStatus !== "rejected") doc.statusBeforeRejection = doc.accountStatus;
     doc.accountStatus = "rejected";
     doc.declined = true;
+    bumpTokenVersion(doc);
     await doc.save();
 
     logEvent(doc._id, model, "admin_rejected", {

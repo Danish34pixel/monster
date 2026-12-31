@@ -18,6 +18,8 @@ const PurchaserSchema = new mongoose.Schema(
     password: { type: String, required: false, select: false },
     resetPasswordToken: { type: String, select: false },
     resetPasswordExpires: { type: Date, select: false },
+    // Raised to invalidate every token issued to this account.
+    tokenVersion: { type: Number, default: 0 },
     aadharImage: { type: String, required: true },
     photo: { type: String, required: true },
     photoPublicId: { type: String, trim: true },
@@ -43,6 +45,10 @@ const PurchaserSchema = new mongoose.Schema(
     pendingPlanKey: { type: String, trim: true },
     subscriptionStartDate: { type: Date, default: null },
     subscriptionEndDate: { type: Date, default: null },
+
+    // Purchases whose period is currently removed (refunded or disputed).
+
+    withheldPaymentIds: { type: [{ type: mongoose.Schema.Types.ObjectId }], default: undefined },
     verifiedAt: { type: Date },
     verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
     createdBy: {

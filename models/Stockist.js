@@ -17,6 +17,14 @@ const StockistSchema = new mongoose.Schema(
     password: { type: String, select: false },
     resetPasswordToken: { type: String, select: false },
     resetPasswordExpires: { type: Date, select: false },
+    // Raised to invalidate every token issued to this account.
+    tokenVersion: { type: Number, default: 0 },
+    // Raised by a password reset to end earlier payment-only tokens. No default,
+    // so records that never had a reset do not gain the field.
+    paymentTokenVersion: { type: Number },
+    // Lockout state for POST /api/stockist/verify-password.
+    passwordCheckFailures: { type: Number, default: 0, select: false },
+    passwordCheckLockUntil: { type: Date, default: null, select: false },
     address: {
       street: { type: String, trim: true, maxlength: 200 },
       city: { type: String, trim: true, maxlength: 120 },
@@ -69,6 +77,26 @@ const StockistSchema = new mongoose.Schema(
     registrationOrderIds: [{ type: String, trim: true }],
     registrationPaymentId: { type: String, trim: true },
     registrationPaidAt: { type: Date, default: null },
+    // Set by the server only (see config/stockistBilling.js). Absent on
+    // stockists under the previous Rs.100 policy; no default on purpose.
+    billingPolicy: { type: String, enum: ["free4_50"] },
+    // The previous registration fee, held as maintenance credit, with its
+    // full history. Written only by services/stockistCreditService.js.
+    maintenanceCredit: {
+      type: new mongoose.Schema(
+        {
+          paymentId: String,
+          grantedPaise: Number,
+          balancePaise: Number,
+          grantedAt: Date,
+          rejected: Boolean,
+          reason: String,
+          entries: [new mongoose.Schema({ key: String, type: { type: String }, amountPaise: Number, at: Date }, { _id: false })],
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     maintenanceRequired: { type: Boolean, default: false },
     // End of the period that is paid for. Maintenance is overdue once this
     // date has passed (plus the grace period, see config/stockistBilling.js).
@@ -110,6 +138,13 @@ const StockistSchema = new mongoose.Schema(
     maintenancePaymentIds: [{ type: String, trim: true }],
     lastMaintenancePaymentId: { type: String, trim: true },
     lastMaintenancePaidAt: { type: Date, default: null },
+    // How far each charge moved the due date, so a refund can undo exactly that.
+    maintenanceCharges: {
+      type: [new mongoose.Schema({ paymentId: String, grantedMs: Number }, { _id: false })],
+      default: undefined,
+    },
+    // Payments currently refunded or disputed.
+    withheldPaymentIds: { type: [{ type: String }], default: undefined },
   },
   { strict: true, timestamps: true }
 );
@@ -121,6 +156,8 @@ StockistSchema.set("toJSON", {
     delete ret.password;
     delete ret.resetPasswordToken;
     delete ret.resetPasswordExpires;
+    delete ret.passwordCheckFailures;
+    delete ret.passwordCheckLockUntil;
     return ret;
   },
 });

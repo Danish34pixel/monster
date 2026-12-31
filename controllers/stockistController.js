@@ -1,11 +1,13 @@
 const mongoose = require("mongoose");
 const bcrypt = require("bcryptjs");
 const Stockist = require("../models/Stockist");
+const { bumpTokenVersion } = require("../services/sessionService");
+const { reserveAttempt, clearAttempts } = require("../utils/passwordCheckThrottle");
+const { describeError } = require("../utils/safeLog");
 const Medicine = require("../models/Medicine");
 const User = require("../models/User");
 const { uploadToCloudinary } = require("../config/cloudinary");
-const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
-const { firstMaintenanceDue, paymentsEnabled } = require("../config/stockistBilling");
+const { firstMaintenanceDue, paymentsEnabled, maintenanceDate, NEW_POLICY } = require("../config/stockistBilling");
 const {
   issueAccessToken,
   issueRefreshToken,
@@ -153,8 +155,7 @@ exports.getStockists = async (req, res) => {
       debugVersion: "v1.0.3-linkage-fix",
     });
   } catch (err) {
-    require("fs").writeFileSync("errlog.txt", String(err.stack || err.message));
-    console.error("DEBUG list stockists err: ", err);
+    console.error("list stockists error:", describeError(err));
     return res
       .status(500)
       .json({ success: false, message: "Failed to fetch stockists" });
@@ -181,7 +182,7 @@ exports.searchByMedicine = async (req, res) => {
       approved: true,
     })
       .select(
-        "name contactPerson phone cntxNumber email address.city address.state medicines availableItems",
+        "name contactPerson phone cntxNumber address.city address.state medicines availableItems",
       )
       .lean();
 
@@ -227,7 +228,7 @@ exports.searchByMedicine = async (req, res) => {
       matchType: "general",
     });
   } catch (err) {
-    console.error("searchByMedicine error:", err);
+    console.error("searchByMedicine error:", describeError(err));
     return res.status(500).json({ success: false, message: "Search failed" });
   }
 };
@@ -270,6 +271,19 @@ exports.uploadProfileImage = async (req, res) => {
   }
 };
 
+// Every new stockist: no registration fee, then the free months, then monthly
+// maintenance at the current price.
+function freeRegistration(now = new Date()) {
+  return {
+    registrationFeeStatus: "paid", // nothing is owed
+    registrationFeeWaived: true,
+    registrationPaidAt: now, // the registration date the free months count from
+    billingPolicy: NEW_POLICY,
+    maintenanceRequired: true,
+    maintenanceNextDueDate: maintenanceDate(now),
+  };
+}
+
 exports.createStockist = async (req, res) => {
   try {
     const payload = buildStockistPayload(req.body || {});
@@ -289,15 +303,8 @@ exports.createStockist = async (req, res) => {
     payload.approved = true;
     payload.declined = false;
 
-    // Admin-created (this route is admin-only): onboarding fee waived,
-    // monthly maintenance still applies from one month after creation.
     // Set server-side only; request body fields are never copied here.
-    const now = new Date();
-    payload.registrationFeeStatus = "paid";
-    payload.registrationFeeWaived = true;
-    payload.registrationPaidAt = now;
-    payload.maintenanceRequired = true;
-    payload.maintenanceNextDueDate = firstMaintenanceDue(now);
+    Object.assign(payload, freeRegistration());
 
     const stockist = await Stockist.create(payload);
     return res
@@ -352,60 +359,30 @@ exports.registerStockist = async (req, res) => {
     payload.approved = false;
     payload.declined = false;
 
-    // New signups pay Rs.100 registration up-front (before admin approval) and
-    // Rs.100/month maintenance starting one month after registration.
-    // Admin-created accounts are identified ONLY by the verified bearer token
-    // (optionalAuthenticate on this route resolves it to a real admin
-    // account). No request field can grant the exemption.
-    const createdByAdmin = !!(req.user && req.user.role === "admin");
-
-    // While payments are switched off, every signup gets the same waiver.
-    const feeWaived = createdByAdmin || !paymentsEnabled();
-
-    payload.maintenanceRequired = true;
-    if (feeWaived) {
-      // Onboarding fee waived; monthly maintenance (and the grace/blocking
-      // rules) still apply, starting one month after creation.
-      const now = new Date();
-      payload.registrationFeeStatus = "paid";
-      payload.registrationFeeWaived = true;
-      payload.registrationPaidAt = now;
-      payload.maintenanceNextDueDate = firstMaintenanceDue(now);
-    } else {
-      payload.registrationFeeStatus = "unpaid";
-    }
+    // No registration fee and no checkout, however the account is created.
+    Object.assign(payload, freeRegistration());
 
     const stockist = await Stockist.create(payload);
 
-    if (feeWaived) {
-      return res.status(201).json({
-        success: true,
-        message: "Registration received. Your account is pending admin approval.",
-        paymentRequired: false,
-        data: sanitizeStockist(stockist),
-      });
-    }
-
     return res.status(201).json({
       success: true,
-      message:
-        "Registration received. Pay the registration fee to submit it for admin approval.",
-      paymentRequired: true,
-      // Payment-only token (not a login token) so the client can start checkout.
-      paymentToken: issueStockistPaymentToken(stockist),
+      message: "Registration received. Your account is pending admin approval.",
+      paymentRequired: false,
       data: sanitizeStockist(stockist),
     });
   } catch (err) {
     if (String(err.message || "").includes("already in use")) {
       return res.status(400).json({ success: false, message: err.message });
     }
-    console.error("Stockist registration failed:", err && err.stack ? err.stack : err);
+    console.error("Stockist registration failed:", describeError(err));
     return res
       .status(500)
       .json({ success: false, message: "Failed to register stockist" });
   }
 };
 
+// A stockist may re-check only their own password. Guessing is limited per
+// account (see utils/passwordCheckThrottle.js).
 exports.verifyStockistPassword = async (req, res) => {
   try {
     const { id, password } = req.body || {};
@@ -415,23 +392,29 @@ exports.verifyStockistPassword = async (req, res) => {
         .json({ success: false, message: "id and password are required" });
     }
 
-    const stockist = await Stockist.findById(id).select("+password");
-    if (!stockist || !stockist.password) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Stockist not found" });
+    // Checked before any lookup, so the answer says nothing about other ids.
+    if (req.user.role !== "stockist" || String(req.user._id) !== String(id)) {
+      return res.status(403).json({ success: false, message: "Access denied." });
     }
 
-    const match = await bcrypt.compare(
-      String(password),
-      String(stockist.password),
+    if (!(await reserveAttempt(req.user._id))) {
+      return res.status(429).json({
+        success: false,
+        message: "Too many failed attempts. Please try again later.",
+      });
+    }
+
+    const stockist = await Stockist.findById(req.user._id).select("+password");
+    const match = Boolean(
+      stockist &&
+        stockist.password &&
+        (await bcrypt.compare(String(password), String(stockist.password))),
     );
     if (!match) {
-      return res
-        .status(401)
-        .json({ success: false, message: "Invalid password" });
+      return res.status(401).json({ success: false, message: "Invalid credentials" });
     }
 
+    await clearAttempts(req.user._id);
     return res.status(200).json({
       success: true,
       data: {
@@ -444,6 +427,7 @@ exports.verifyStockistPassword = async (req, res) => {
       },
     });
   } catch (err) {
+    console.error("verifyStockistPassword error:", describeError(err));
     return res
       .status(500)
       .json({ success: false, message: "Password verification failed" });
@@ -482,6 +466,20 @@ exports.getStockistById = async (req, res) => {
       return res
         .status(404)
         .json({ success: false, message: "Stockist not found" });
+    }
+
+    // Other accounts see approved stockists only, without the licence document.
+    const viewer = req.user || {};
+    const isSelf = viewer.role === "stockist" && String(viewer._id) === String(stockist._id);
+    const isOwnStaff = viewer.role === "staff" && String(viewer.stockist) === String(stockist._id);
+    if (viewer.role !== "admin" && !isSelf) {
+      const listed = stockist.approved === true && stockist.status === "approved";
+      if (!listed && !isOwnStaff) {
+        return res
+          .status(404)
+          .json({ success: false, message: "Stockist not found" });
+      }
+      delete stockist.licenseImageUrl;
     }
 
     return res.status(200).json({ success: true, data: stockist });
@@ -562,6 +560,7 @@ exports.declineStockist = async (req, res) => {
     stockist.declined = true;
     stockist.approved = false;
     stockist.status = "declined";
+    bumpTokenVersion(stockist);
     stockist.declinedAt = new Date();
     await stockist.save();
 

@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const Razorpay = require("razorpay");
 const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Stockist = require("../models/Stockist");
@@ -12,6 +13,41 @@ const ChatBlock = require("../models/ChatBlock");
 const PurchaseCardRequest = require("../models/PurchaseCardRequest");
 
 const MODELS = { user: User, medical_owner: User, purchaser: Purchaser, stockist: Stockist, staff: Staff };
+
+// A subscription in one of these states can never charge again.
+const ENDED = new Set(["cancelled", "completed", "expired"]);
+const LOCK_MS = 60 * 1000; // the same claim the auto-pay endpoints take
+
+const refusal = (status, message) => Object.assign(new Error(message), { status });
+
+let client;
+const razorpay = () =>
+  (client ||= new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET }));
+
+// Read-only: throws unless Razorpay confirms that every subscription ever
+// recorded for this stockist has ended. Nothing is cancelled here.
+async function assertNothingCanCharge(stockist) {
+  const replacement = stockist.maintenanceReplacement || {};
+  const ids = new Set(
+    [
+      stockist.maintenanceSubscriptionId,
+      ...(stockist.maintenanceSubscriptionIds || []),
+      replacement.subscriptionId,
+      replacement.previousSubscriptionId,
+    ].filter(Boolean),
+  );
+  for (const id of ids) {
+    let sub;
+    try {
+      sub = await razorpay().subscriptions.fetch(id);
+    } catch {
+      throw refusal(503, "We could not confirm that your auto-pay has ended, so your account was not deleted. Please try again later or contact support.");
+    }
+    if (!sub || sub.id !== id || !ENDED.has(sub.status)) {
+      throw refusal(409, "Your account has an auto-pay subscription that can still charge you. Please contact support to cancel it, then delete your account.");
+    }
+  }
+}
 
 /**
  * Permanently deletes an account and personal data linked to it.
@@ -34,6 +70,28 @@ async function deleteAccount(account) {
   }
   const id = new mongoose.Types.ObjectId(String(account._id));
 
+  if (role !== "stockist") return deleteRecords(Model, id, role);
+
+  // Hold the subscription claim so no new subscription can appear meanwhile.
+  const stockist = await Stockist.findOneAndUpdate(
+    {
+      _id: id,
+      $or: [{ maintenanceSubscriptionLockedAt: null }, { maintenanceSubscriptionLockedAt: { $lt: new Date(Date.now() - LOCK_MS) } }],
+    },
+    { $set: { maintenanceSubscriptionLockedAt: new Date() } },
+    { new: true },
+  );
+  if (!stockist) throw refusal(409, "An auto-pay change is in progress. Please try again in a minute.");
+  try {
+    await assertNothingCanCharge(stockist);
+    await deleteRecords(Model, id, role);
+  } catch (err) {
+    await Stockist.updateOne({ _id: id }, { $set: { maintenanceSubscriptionLockedAt: null } });
+    throw err;
+  }
+}
+
+async function deleteRecords(Model, id, role) {
   // Linked data (best effort; each step independent)
   const tasks = [
     UrgentRequestMessage.deleteMany({ senderId: id }),
