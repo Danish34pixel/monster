@@ -9,7 +9,9 @@ const {
   MAINTENANCE_FEE_PAISE,
   NEW_MAINTENANCE_FEE_PAISE,
   maintenanceDate,
+  firstPaymentDate,
   maintenanceDueDate,
+  newPolicyChargesEarly,
   isNewPolicy,
   monthlyFeePaise,
   creditSummary,
@@ -127,7 +129,7 @@ function billingSummary(s) {
     registrationFeeWaived: !!s.registrationFeeWaived,
     registrationFee: s.registrationFeeWaived ? 0 : REGISTRATION_FEE_PAISE / 100,
     maintenanceFee: monthlyFeePaise(s) / 100,
-    // The free months end the day before this date.
+    // Nothing is charged before this date (a 1st): the day after the last free day.
     freeUntil: newPolicy && registeredAt ? maintenanceDate(registeredAt) : null,
     // First date money is actually collected (after the free months and credit).
     firstPaymentDate: newPolicy && registeredAt ? maintenanceDate(registeredAt, creditMonths) : null,
@@ -539,7 +541,7 @@ async function finalizeReplacement(stockistId, newSubId, { by, via } = {}) {
 
   // The whole point: its first charge must be exactly when billing is due.
   const startMs = (Number(sub.start_at) || 0) * 1000;
-  const expectedMs = effectiveDueDate(s.maintenanceNextDueDate).getTime();
+  const expectedMs = effectiveDueDate(maintenanceDueDate(s)).getTime();
   if (!startMs || startMs < getBillingStart().getTime() || Math.abs(startMs - expectedMs) > START_TOLERANCE_MS) {
     return fail("replacement_wrong_start", true);
   }
@@ -616,7 +618,8 @@ async function replacementFlow(cur, planId, { by } = {}) {
   if (old.id !== cur.maintenanceSubscriptionId) return { action: "blocked" };
   if (old.notes && old.notes.stockistId && String(old.notes.stockistId) !== String(cur._id)) return { action: "blocked" };
   // paused / pending / halted / terminal states keep their existing handling.
-  if (!REPLACEABLE_STATES.has(old.status) || !subscriptionChargesBeforeStart(old)) return { action: "not_needed" };
+  const tooEarly = subscriptionChargesBeforeStart(old) || newPolicyChargesEarly(cur, old);
+  if (!REPLACEABLE_STATES.has(old.status) || !tooEarly) return { action: "not_needed" };
 
   const startAt = startAtFor(cur);
   const body = {
@@ -1743,10 +1746,8 @@ async function handleSubscriptionEvent(event) {
       // old subscription that was dated too early) never counts as maintenance paid:
       // it is audited and the verified capture goes through the stale-charge refund path.
       const chargedAtMs = (Number(pay.created_at) || 0) * 1000 || Date.now();
-      // For a new-policy stockist that includes the whole free period.
-      const earliestMs = isNewPolicy(s) && s.registrationPaidAt
-        ? maintenanceDate(s.registrationPaidAt).getTime()
-        : getBillingStart().getTime();
+      // For a new-policy stockist that includes the free and the credited months.
+      const earliestMs = (firstPaymentDate(s) || getBillingStart()).getTime();
       if (chargedAtMs < earliestMs) {
         logEvent(s._id, "Stockist", "stockist_early_charge", { paymentId: pay.id, subscriptionId: sub.id, chargedAt: new Date(chargedAtMs) });
         await reconcileStaleCharge(s, sub, pay.id);

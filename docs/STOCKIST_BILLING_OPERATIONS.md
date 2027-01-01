@@ -5,7 +5,7 @@ Nothing here has been verified against live Razorpay; all behaviour is covered b
 ## Rules
 
 - New stockists, self-registered or created by an admin: no registration fee, 4 calendar months free, then Rs 50/month
-  (see "Pricing for new stockists"). 7-day grace after a missed due date, then blocked.
+  from the next 1st of a month (see "Pricing for new stockists"). 7-day grace after a missed due date, then blocked.
 - Previous policy, still valid for stockists already on it: Rs 100 registration fee and Rs 100/month.
 - Legacy stockists: free, never blocked.
 - Paused autopay does NOT waive maintenance: due date and grace keep running; blocked after grace if unpaid.
@@ -49,6 +49,23 @@ It adopts unknown-outcome refunds older than 60 min, refreshes pending refunds o
 ## Pricing for new stockists
 
 No registration fee; 4 calendar months free (IST); then Rs.50/month on `RAZORPAY_STOCKIST_NEW_PLAN_ID`.
+
+**First payment date:** the first 1st of a month, 00:00 IST, on or after the day the four months are complete, and never
+before `STOCKIST_BILLING_START`. If they are complete on a 1st, that day counts. Later payments are due on each following 1st.
+
+| Registered (IST) | Four months complete | First payment |
+| --- | --- | --- |
+| 1 Jan 2027 | 1 May 2027 | 1 May 2027 |
+| 10 Jan 2027 | 10 May 2027 | 1 June 2027 |
+| 28 Jan 2027 | 28 May 2027 | 1 June 2027 |
+| 1 Feb 2027 | 1 June 2027 | 1 June 2027 |
+| 31 Oct 2027 | 29 Feb 2028 | 1 March 2028 |
+
+- Days between completion and that 1st are free. Grace (7 days) starts on the due date.
+- Credit from a previous Rs.100 fee covers the first two of these 1sts: registered 10 Jan 2027 -> credit 1 June and 1 July, first payment 1 August.
+- **Set up late:** if the due date has passed when auto-pay is authorised, that month is charged at once. Razorpay is then expected
+  to renew on that day of the month, not on the 1st. See `NEW_STOCKIST_FIRST_PAYMENT_DATE_FIX.md`, section 7.
+
 Existing subscribers stay on Rs.100/month (`RAZORPAY_STOCKIST_PLAN_ID`). A verified, previously paid Rs.100 fee becomes credit for two months,
 applied only where the stockist has no subscription yet; otherwise it is shown as on hold.
 Set `STOCKIST_BILLING_START` to no earlier than the day payments are switched on, so credit is not spent on unbilled months.

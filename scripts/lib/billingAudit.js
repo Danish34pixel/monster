@@ -1,7 +1,7 @@
 // Shared READ-ONLY helpers for the stockist billing migration scripts.
 const mongoose = require("mongoose");
 const Stockist = require("../../models/Stockist");
-const { getBillingStart, effectiveDueDate } = require("../../config/stockistBilling");
+const { getBillingStart, effectiveDueDate, newPolicyChargesEarly } = require("../../config/stockistBilling");
 
 async function connect() {
   const uri = process.env.MONGO_URI || process.env.MONGODB_URI || process.env.DB_URI;
@@ -29,7 +29,8 @@ const iso = (sec) => (sec ? new Date(sec * 1000).toISOString() : null);
 /**
  * action:
  *   ok                  due date and subscription both start on/after the billing start
- *   replace             subscription would charge before the billing start -> safe replacement
+ *   replace             subscription would charge before the billing start, or before a new-policy
+ *                       stockist's first payment date -> safe replacement
  *   create              no subscription: stockist must set up autopay (dated at the billing start)
  *   replacement_pending a replacement is already waiting for the stockist to authorise it
  *   manual_review       paused / pending / halted / unknown: not touched automatically
@@ -75,7 +76,9 @@ async function classify(s, rz) {
     row.rzPaidCount = sub.paid_count;
     row.rzPlan = sub.plan_id;
     const next = Number(sub.charge_at || sub.start_at) || 0;
-    const early = (Number(sub.paid_count) || 0) === 0 && (next ? next * 1000 < start.getTime() : Date.now() < start.getTime());
+    const early =
+      ((Number(sub.paid_count) || 0) === 0 && (next ? next * 1000 < start.getTime() : Date.now() < start.getTime())) ||
+      newPolicyChargesEarly(s, sub);
     if (["created", "authenticated", "active"].includes(sub.status)) row.action = early ? "replace" : "ok";
     else if (["cancelled", "completed", "expired"].includes(sub.status)) row.action = "create";
     else row.action = "manual_review";

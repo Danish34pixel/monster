@@ -16,7 +16,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 
 // ---------------------------------------------------------- fake Razorpay
-const rz = { payments: {}, subs: {}, invoices: {}, plans: {}, down: false, created: [], cancelled: [] };
+const rz = { payments: {}, subs: {}, invoices: {}, plans: {}, down: false, created: [], cancelled: [], refunded: [], nextId: 0 };
 const gone = () => Object.assign(new Error("not found"), { statusCode: 400 });
 const pick = (bag, id) => {
   if (rz.down) throw new Error("ECONNRESET");
@@ -26,7 +26,15 @@ const pick = (bag, id) => {
 class FakeRazorpay {
   constructor() {
     this.plans = { fetch: async (id) => pick(rz.plans, id) };
-    this.payments = { fetch: async (id) => pick(rz.payments, id) };
+    this.payments = {
+      fetch: async (id) => pick(rz.payments, id),
+      fetchMultipleRefund: async (id) => ({ items: rz.refunded.filter((r) => r.payment_id === id) }),
+      refund: async (id, { amount }) => {
+        const refund = { id: `rfnd_${id}`, payment_id: id, amount, status: "processed" };
+        rz.refunded.push(refund);
+        return refund;
+      },
+    };
     this.invoices = {
       fetch: async (id) => pick(rz.invoices, id),
       all: async (q) => ({ items: Object.values(rz.invoices).filter((i) => i.sub === q.subscription_id && i.payment_id === q.payment_id) }),
@@ -35,13 +43,14 @@ class FakeRazorpay {
       fetch: async (id) => pick(rz.subs, id),
       create: async (body) => {
         if (rz.down) throw new Error("ECONNRESET");
-        const sub = { id: `sub_${rz.created.length + 1}`, status: "created", paid_count: 0, ...body, charge_at: body.start_at };
+        const sub = { id: `sub_${(rz.nextId += 1)}`, status: "created", paid_count: 0, ...body, charge_at: body.start_at };
         rz.subs[sub.id] = sub;
         rz.created.push(body);
         return { ...sub };
       },
       cancel: async (id) => {
         rz.cancelled.push(id);
+        if (rz.subs[id]) rz.subs[id].status = "cancelled";
         return pick(rz.subs, id);
       },
     };
@@ -71,7 +80,7 @@ before(() =>
 );
 after(() => H.stop());
 beforeEach(() => {
-  Object.assign(rz, { payments: {}, subs: {}, invoices: {}, down: false, created: [], cancelled: [] });
+  Object.assign(rz, { payments: {}, subs: {}, invoices: {}, down: false, created: [], cancelled: [], refunded: [] });
   rz.plans = {
     plan_old_100: { period: "monthly", interval: 1, item: { amount: 10000, currency: "INR" } },
     plan_new_50: { period: "monthly", interval: 1, item: { amount: 5000, currency: "INR" } },
@@ -110,16 +119,13 @@ const fresh = (registeredAt, extra = {}) =>
     ...extra,
   });
 
-test("four calendar months in IST: example, month ends, leap years, late-night signups", () => {
+test("four calendar months in IST, then the next 1st (details: stockistFirstPaymentDate.test.js)", () => {
   const due = (reg, n) => billing.maintenanceDate(at(reg), n);
-  assert.deepEqual(due("2027-01-10T10:00:00"), day("2027-05-10"));
-  assert.deepEqual(due("2027-10-31T10:00:00"), day("2028-02-29"), "leap year, clamped");
-  assert.deepEqual(due("2027-10-31T10:00:00", 1), day("2028-03-31"), "no drift to the 29th");
-  assert.deepEqual(due("2026-10-31T10:00:00"), day("2027-02-28"), "not a leap year");
-  assert.deepEqual(due("2028-02-29T10:00:00"), day("2028-06-29"));
-  // 00:30 IST is still the previous day in UTC: the IST date is what counts.
-  assert.deepEqual(due("2027-01-10T00:30:00"), day("2027-05-10"));
-  assert.deepEqual(due("2027-01-09T23:59:00"), day("2027-05-09"));
+  assert.deepEqual(due("2027-01-10T10:00:00"), day("2027-06-01"));
+  assert.deepEqual(due("2027-10-31T10:00:00"), day("2028-03-01"), "complete 29 Feb 2028");
+  assert.deepEqual(due("2027-10-31T10:00:00", 1), day("2028-04-01"));
+  assert.deepEqual(due("2026-10-31T10:00:00"), day("2027-03-01"), "complete 28 Feb 2027");
+  assert.deepEqual(due("2028-02-29T10:00:00"), day("2028-07-01"));
 });
 
 test("nothing is charged before the billing start, even if the free months end earlier", () => {
@@ -127,7 +133,7 @@ test("nothing is charged before the billing start, even if the free months end e
   try {
     assert.deepEqual(billing.maintenanceDate(at("2026-09-15T12:00:00")), day("2027-04-01"));
     assert.deepEqual(billing.maintenanceDate(at("2026-09-15T12:00:00"), 2), day("2027-06-01"));
-    assert.deepEqual(billing.maintenanceDate(at("2027-01-10T12:00:00")), day("2027-05-10"));
+    assert.deepEqual(billing.maintenanceDate(at("2027-01-10T12:00:00")), day("2027-06-01"));
   } finally {
     process.env.STOCKIST_BILLING_START = "2000-01-01T00:00:00+05:30";
   }
@@ -198,24 +204,28 @@ test("verified Rs.100 payment: Rs.100 credit, two adjustments, then the first pa
   const s = await payer(at("2027-01-10T11:00:00"));
   const original = rz.payments[s.registrationPaymentId];
   // Correct before anything is recorded.
-  assert.deepEqual(billing.getBillingState(s, day("2027-05-20")).dueDate, day("2027-07-10"));
-  assert.equal(billing.getBillingState(s, day("2027-07-01")).blocked, false);
+  assert.deepEqual(billing.getBillingState(s, day("2027-05-20")).dueDate, day("2027-08-01"));
+  assert.equal(billing.getBillingState(s, day("2027-08-01")).inGrace, false);
+  assert.equal(billing.getBillingState(s, at("2027-08-01T00:00:01")).inGrace, true);
 
   const run = async (now) => (await settleCredit(await Stockist.findById(s._id), razorpay, now)).stockist;
-  let d = await run(day("2027-05-09"));
-  assert.equal(d.maintenanceCredit.balancePaise, 10000, "nothing is used during the free months");
+  let d = await run(at("2027-05-31T23:59:59"));
+  assert.equal(d.maintenanceCredit.balancePaise, 10000, "nothing is used before 1 June");
   assert.equal(d.billingPolicy, "free4_50");
-  assert.deepEqual(d.maintenanceNextDueDate, day("2027-07-10"));
+  assert.deepEqual(d.maintenanceNextDueDate, day("2027-08-01"));
 
-  d = await run(day("2027-05-10"));
+  d = await run(day("2027-06-01"));
   assert.equal(d.maintenanceCredit.balancePaise, 5000);
-  d = await run(day("2027-06-10"));
+  d = await run(at("2027-06-30T23:59:59"));
+  assert.equal(d.maintenanceCredit.balancePaise, 5000, "the second month is not used early");
+  d = await run(day("2027-07-01"));
   d = await run(day("2027-08-01")); // repeating changes nothing
   assert.equal(d.maintenanceCredit.balancePaise, 0);
   assert.deepEqual(
     d.maintenanceCredit.entries.map((e) => [e.type, e.amountPaise]),
     [["grant", 10000], ["debit", 5000], ["debit", 5000]],
   );
+  assert.deepEqual(d.maintenanceCredit.entries.slice(1).map((e) => e.at), [day("2027-06-01"), day("2027-07-01")]);
   // The original payment record is untouched and nothing was refunded.
   assert.equal(d.registrationPaymentId, s.registrationPaymentId);
   assert.equal(d.registrationPaidAt.getTime(), s.registrationPaidAt.getTime());
@@ -320,7 +330,7 @@ async function charged(s, paymentId, { amount = 5000, createdAt = new Date(), pe
 }
 
 test("first Rs.50 charge moves the due date once; duplicates and Rs.100 amounts do not", async () => {
-  const registeredAt = new Date(Date.now() - 130 * DAY); // free months are over
+  const registeredAt = new Date(Date.now() - 160 * DAY); // the first payment date has passed
   const s = await fresh(registeredAt, { maintenanceSubscriptionId: "sub_new", maintenanceSubscriptionIds: ["sub_new"] });
   const periodEnd = billing.maintenanceDate(registeredAt, 1);
   const wrong = await charged(s, "pay_100", { amount: 10000, periodEnd });
@@ -386,7 +396,7 @@ test("credit changes leave an audit trail: who, whom, how much, why and which pa
   const good = await payer(paid);
   const bad = await payer(paid, {}, { amount_refunded: 10000 });
   const [goodId, badId] = [good.registrationPaymentId, bad.registrationPaymentId];
-  const later = at("2027-02-15T00:00:00"); // the first credited month
+  const later = at("2027-03-01T00:00:00"); // the first credited month
   for (const s of [good, bad]) await settleCredit(await Stockist.findById(s._id), razorpay, later);
   await settleCredit(await Stockist.findById(good._id), razorpay, later);
   await flushEvents();
@@ -403,4 +413,136 @@ test("credit changes leave an audit trail: who, whom, how much, why and which pa
     ["stockist_credit_applied", 5000, "monthly_maintenance", "debit:0", goodId],
   ]);
   assert.deepEqual(await trail(bad), [["stockist_credit_refused", 0, "payment_refunded", badId, badId]]);
+});
+
+// -------------------------------------- first payment date across the whole flow
+// These use fixed dates far in the future so the result never depends on today.
+const isFirstIST = (d) => {
+  const ist = new Date(new Date(d).getTime() + billing.IST_OFFSET_MS);
+  return ist.getUTCDate() === 1 && ist.getTime() % DAY === 0;
+};
+const REG = "2091-01-10T10:00:00"; // four months complete 10 May 2091
+const DUE = day("2091-06-01");
+const secs = (d) => d.getTime() / 1000;
+
+test("start_at, due date and billing summary all give the same 1st of the month", async () => {
+  const s = await fresh(at(REG));
+  assert.equal((await subscribe(s)).status, 200);
+  assert.equal(rz.created[0].start_at, secs(DUE));
+  assert.deepEqual((await load(s)).maintenanceNextDueDate, DUE);
+  const data = await status(s);
+  for (const k of ["freeUntil", "firstPaymentDate", "maintenanceNextDueDate"]) assert.deepEqual(new Date(data[k]), DUE, k);
+});
+
+test("a date saved under the earlier same-day rule is read as the next 1st and never rewritten", async () => {
+  const old = day("2091-05-10");
+  const s = await fresh(at(REG), { maintenanceNextDueDate: old });
+  assert.deepEqual(billing.getBillingState(s, at("2091-05-25T12:00:00")).dueDate, DUE);
+  assert.equal(billing.getBillingState(s, at("2091-05-25T12:00:00")).blocked, false, "the old date would have blocked on 17 May");
+  assert.deepEqual(new Date((await status(s)).maintenanceNextDueDate), DUE);
+  await subscribe(s);
+  assert.equal(rz.created[0].start_at, secs(DUE));
+  assert.deepEqual((await load(s)).maintenanceNextDueDate, old, "the record is unchanged");
+});
+
+test("credited months fall on two 1sts and auto-pay starts on the third", async () => {
+  const s = await payer(at(REG));
+  await subscribe(s);
+  assert.equal(rz.created[0].start_at, secs(day("2091-08-01")));
+  const data = await status(s);
+  assert.deepEqual(data.credit.schedule.map((e) => new Date(e.date)), [DUE, day("2091-07-01")]);
+  assert.deepEqual(new Date(data.firstPaymentDate), day("2091-08-01"));
+  assert.deepEqual((await load(s)).maintenanceNextDueDate, day("2091-08-01"));
+});
+
+test("an unpaid subscription dated by the earlier rule is replaced, and only then cancelled", async () => {
+  for (const was of ["created", "authenticated"]) {
+    Object.assign(rz, { subs: {}, created: [], cancelled: [] });
+    const s = await fresh(at(REG), {
+      maintenanceNextDueDate: day("2091-05-10"),
+      maintenanceSubscriptionId: "sub_early",
+      maintenanceSubscriptionIds: ["sub_early"],
+    });
+    const notes = { stockistId: String(s._id) };
+    const early = secs(day("2091-05-10"));
+    rz.subs.sub_early = { id: "sub_early", plan_id: "plan_new_50", status: was, paid_count: 0, start_at: early, charge_at: early, notes };
+    const r = await subscribe(s);
+    const id = r.body.subscriptionId;
+    assert.notEqual(id, "sub_early", was);
+    assert.equal(rz.created[0].start_at, secs(DUE));
+    assert.equal(rz.cancelled.length, 0, "the old one stays until the new one is authorised");
+
+    rz.subs[id].status = "authenticated";
+    await webhook({ event: "subscription.authenticated", payload: { subscription: { entity: { id, notes } } } });
+    const d = await load(s);
+    assert.equal(d.maintenanceSubscriptionId, id, was);
+    assert.equal(d.maintenanceReplacement.status, "completed");
+    assert.deepEqual(rz.cancelled, ["sub_early"]);
+    assert.equal(rz.created.length, 1);
+  }
+});
+
+test("a correctly dated or already paid Rs.50 subscription is not replaced", async () => {
+  const s = await fresh(at(REG), { maintenanceSubscriptionId: "sub_ok", maintenanceSubscriptionIds: ["sub_ok"] });
+  const notes = { stockistId: String(s._id) };
+  for (const sub of [
+    { paid_count: 0, start_at: secs(DUE), charge_at: secs(DUE) },
+    { paid_count: 1, start_at: secs(day("2091-05-10")), charge_at: secs(day("2091-05-10")) },
+  ]) {
+    rz.subs.sub_ok = { id: "sub_ok", plan_id: "plan_new_50", status: "active", notes, ...sub };
+    assert.equal((await subscribe(s)).body.alreadyAuthorized, true);
+  }
+  assert.equal(rz.created.length, 0);
+  assert.equal(rz.cancelled.length, 0);
+});
+
+test("charges: too early is refused, the first and later ones keep the due date on the 1st", async () => {
+  const s = await fresh(at(REG), { maintenanceSubscriptionId: "sub_c", maintenanceSubscriptionIds: ["sub_c"] });
+  const early = await charged(s, "pay_early", { createdAt: day("2091-05-10"), periodEnd: day("2091-06-10") });
+  assert.equal(early.early, true);
+  assert.deepEqual(rz.refunded.map((r) => [r.payment_id, r.amount]), [["pay_early", 5000]]);
+  assert.deepEqual((await load(s)).maintenanceNextDueDate, DUE);
+  for (const [n, from, to] of [[1, "2091-06-01", "2091-07-01"], [2, "2091-07-01", "2091-08-01"], [3, "2091-08-01", "2091-09-01"]]) {
+    await charged(s, `pay_m${n}`, { createdAt: day(from), periodEnd: day(to) });
+    const d = await load(s);
+    assert.deepEqual(d.maintenanceNextDueDate, day(to));
+    assert.ok(isFirstIST(d.maintenanceNextDueDate));
+  }
+});
+
+test("a charge during the credited months is refused as early", async () => {
+  const s = await payer(at(REG));
+  await status(s); // records the credit
+  await Stockist.updateOne({ _id: s._id }, { $set: { maintenanceSubscriptionId: "sub_cr", maintenanceSubscriptionIds: ["sub_cr"] } });
+  const d = await load(s);
+  assert.equal((await charged(d, "pay_credit_month", { createdAt: DUE, periodEnd: day("2091-07-01") })).early, true);
+  assert.equal((await charged(d, "pay_first", { createdAt: day("2091-08-01"), periodEnd: day("2091-09-01") })).early, undefined);
+  assert.deepEqual((await load(s)).maintenanceNextDueDate, day("2091-09-01"));
+});
+
+// KNOWN LIMIT, see docs/NEW_STOCKIST_FIRST_PAYMENT_DATE_FIX.md: an overdue month is
+// collected at once, so Razorpay's cycle then follows the day auto-pay was set up.
+test("auto-pay set up after the due date charges the overdue month immediately", async () => {
+  const s = await fresh(new Date(Date.now() - 200 * DAY));
+  await subscribe(s);
+  assert.equal(rz.created.length, 1);
+  assert.equal(rz.created[0].start_at, undefined);
+});
+
+test("the overdue sign-in reply and the billing audit use the same first payment date", async () => {
+  // Registered 200 days ago with a due date saved by the earlier rule.
+  const registeredAt = new Date(Date.now() - 200 * DAY);
+  const s = await fresh(registeredAt, { maintenanceNextDueDate: billing.addCalendarMonthsIST(registeredAt, 4) });
+  const r = await H.call("POST", "/api/auth/login", { body: { email: s.email, password: H.PASSWORD, role: "stockist" } });
+  assert.equal(r.status, 403);
+  assert.equal(r.body.accountStatus, "maintenance_overdue");
+  assert.ok(isFirstIST(r.body.maintenanceNextDueDate));
+  assert.equal(new Date(r.body.maintenanceNextDueDate).getTime(), billing.maintenanceDate(registeredAt).getTime());
+
+  const { classify } = require("../scripts/lib/billingAudit");
+  const future = await fresh(at(REG), { maintenanceSubscriptionId: "sub_audit", maintenanceSubscriptionIds: ["sub_audit"] });
+  for (const [start, action] of [[day("2091-05-10"), "replace"], [DUE, "ok"]]) {
+    rz.subs.sub_audit = { id: "sub_audit", plan_id: "plan_new_50", status: "authenticated", paid_count: 0, charge_at: secs(start) };
+    assert.equal((await classify(future, razorpay())).action, action);
+  }
 });

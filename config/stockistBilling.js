@@ -86,13 +86,15 @@ function addCalendarMonthsIST(date, months) {
   return new Date(Date.UTC(y, m, Math.min(ist.getUTCDate(), lastDay)) - IST_OFFSET_MS);
 }
 
-// The n-th maintenance date of a new-policy stockist (0 = first day after the
-// free period). Nothing is ever due before the billing start.
+// The n-th maintenance date of a new-policy stockist, always 00:00 IST on a 1st.
+// n = 0 is the first 1st on or after the day the four free months are complete
+// (that day itself when it is a 1st), never before the billing start.
+// Registered 1 Jan -> 1 May; registered 10 Jan -> complete 10 May -> 1 June.
 function maintenanceDate(registeredAt, n = 0) {
   const start = getBillingStart();
-  return addCalendarMonthsIST(registeredAt, FREE_MONTHS) >= start
-    ? addCalendarMonthsIST(registeredAt, FREE_MONTHS + n)
-    : addCalendarMonthsIST(start, n);
+  const freeMonthsComplete = addCalendarMonthsIST(registeredAt, FREE_MONTHS);
+  const first = nextFirstOfMonthIST(freeMonthsComplete > start ? freeMonthsComplete : start);
+  return addCalendarMonthsIST(first, n);
 }
 
 const hasSubscription = (s) =>
@@ -115,10 +117,38 @@ const isNewPolicy = (s) => Boolean(s && (s.billingPolicy === NEW_POLICY || isCre
 
 const monthlyFeePaise = (s) => (isNewPolicy(s) ? NEW_MAINTENANCE_FEE_PAISE : MAINTENANCE_FEE_PAISE);
 
-// The stored due date, except for an eligible credit that is not yet recorded.
+// The first date a new-policy stockist may be charged: after the free months and
+// any credited months. Null for the previous policy or without a usable date.
+function firstPaymentDate(s) {
+  if (!isNewPolicy(s)) return null;
+  const registeredAt = parseDate(s.registrationPaidAt) || parseDate(s.createdAt);
+  if (!registeredAt) return null;
+  if (isCreditEligible(s)) return maintenanceDate(registeredAt, CREDIT_MONTHS);
+  const c = s.maintenanceCredit;
+  const usable = c && c.grantedPaise && !(s.withheldPaymentIds || []).includes(c.paymentId);
+  return maintenanceDate(registeredAt, usable ? Math.floor(c.grantedPaise / NEW_MAINTENANCE_FEE_PAISE) : 0);
+}
+
+// The stored due date. For a new-policy stockist it is never earlier than the
+// first payment date: records saved under the earlier same-day rule (10 May
+// instead of 1 June) are read correctly without being rewritten.
 function maintenanceDueDate(s) {
-  if (isCreditEligible(s)) return maintenanceDate(s.registrationPaidAt, CREDIT_MONTHS);
-  return parseDate(s.maintenanceNextDueDate);
+  const first = firstPaymentDate(s);
+  if (isCreditEligible(s)) return first;
+  const stored = parseDate(s.maintenanceNextDueDate);
+  return first && (!stored || stored < first) ? first : stored;
+}
+
+// True when a new-policy stockist's unpaid Rs.50 subscription would charge before
+// the (still future) due date, e.g. one created under the earlier same-day rule.
+// Previous-price subscriptions are never judged here.
+function newPolicyChargesEarly(s, sub, nowMs = Date.now()) {
+  if (!isNewPolicy(s) || !sub || Number(sub.paid_count) > 0) return false;
+  if (sub.plan_id && sub.plan_id === process.env.RAZORPAY_STOCKIST_PLAN_ID) return false;
+  const due = effectiveDueDate(maintenanceDueDate(s)).getTime();
+  if (due <= nowMs) return false;
+  const chargeAt = (Number(sub.charge_at || sub.start_at) || 0) * 1000;
+  return chargeAt < due - 60 * 1000; // no date at all = charged when authorised
 }
 
 // What the previous registration fee is worth to this stockist, or null.
@@ -179,9 +209,9 @@ function subscriptionStartAtSeconds(dueValue, nowMs = Date.now()) {
  * - Legacy stockists (maintenanceRequired falsy) are never billed or blocked.
  * - A billed stockist whose registration fee is paid but whose
  *   maintenanceNextDueDate is missing/invalid is NOT given a free pass: the due
- *   date is derived from registrationPaidAt (or createdAt) + 1 month. If no
- *   usable date exists at all the account is treated as blocked until a charge
- *   sets a valid date.
+ *   date is derived from registrationPaidAt (or createdAt): + 1 month under the
+ *   previous policy, firstPaymentDate() under the new one. If no usable date
+ *   exists at all the account is treated as blocked until a charge sets one.
  * - No due date is ever earlier than the billing start (see effectiveDueDate).
  */
 function getBillingState(stockist, now = new Date()) {
@@ -193,11 +223,11 @@ function getBillingState(stockist, now = new Date()) {
   }
 
   let due = maintenanceDueDate(stockist);
-  let derived = false;
+  let derived = Boolean(due) && !isCreditEligible(stockist) && !parseDate(stockist.maintenanceNextDueDate);
   if (!due) {
     const base = parseDate(stockist.registrationPaidAt) || parseDate(stockist.createdAt);
     if (base) {
-      due = isNewPolicy(stockist) ? maintenanceDate(base) : firstMaintenanceDue(base);
+      due = firstMaintenanceDue(base); // previous policy only
       derived = true;
     }
   }
@@ -234,7 +264,9 @@ module.exports = {
   isCreditEligible,
   isNewPolicy,
   monthlyFeePaise,
+  firstPaymentDate,
   maintenanceDueDate,
+  newPolicyChargesEarly,
   creditSummary,
   GRACE_DAYS,
   IST_OFFSET_MS,

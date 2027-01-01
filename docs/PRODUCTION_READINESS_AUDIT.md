@@ -52,7 +52,9 @@ Details: `SECURITY_FINDINGS_AND_FIXES.md` and `TEST_FAILURE_REPAIR_REPORT.md`.
 
 ## Business rules
 
-Unchanged. `config/stockistBilling.js` and `config/subscriptionPlans.js` were not edited. Registration is free, then four calendar months free, then Rs.50 a month. Existing Rs.100 subscribers keep their plan. The existing tests for these rules are unchanged and pass.
+Registration is free, then four calendar months free, then Rs.50 a month. Existing Rs.100 subscribers keep their plan. The audit itself changed no business rule.
+
+**Changed afterwards, on 1 January 2027, at the owner's request:** a new stockist's first payment is now on the next 1st of a month on or after the four free months are complete, instead of on the same day of the month as the registration (registered 10 January: 1 June, not 10 May). Prices and the Rs.100 policy are unchanged. `npm test` after this change: 454 run, 454 passed, 0 skipped. Details: `NEW_STOCKIST_FIRST_PAYMENT_DATE_FIX.md`. The overall result of this audit does not change: **not production ready**.
 
 ## Data preservation
 

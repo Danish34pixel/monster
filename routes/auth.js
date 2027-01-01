@@ -8,7 +8,7 @@ const Staff = require("../models/Staff");
 const { logEvent } = require("../utils/eventLog");
 const { describeError } = require("../utils/safeLog");
 const logger = require("../utils/logger");
-const { getBillingState } = require("../config/stockistBilling");
+const { getBillingState, maintenanceDueDate } = require("../config/stockistBilling");
 const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
 
 // Roles that must pay before login is granted
@@ -449,7 +449,7 @@ router.post(
               ? "Please pay the Rs.100 registration fee to continue."
               : "Your monthly maintenance charge is overdue. Please pay to regain access.",
             paymentToken: issueStockistPaymentToken(user),
-            maintenanceNextDueDate: user.maintenanceNextDueDate || null,
+            maintenanceNextDueDate: maintenanceDueDate(user),
           });
         }
         if (declined || user.status !== "approved") {
