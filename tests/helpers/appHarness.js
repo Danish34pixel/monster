@@ -9,7 +9,7 @@ const BASE_ENV = {
   FRONTEND_URL: "https://app.example.test",
   RAZORPAY_WEBHOOK_SECRET: "dummy_webhook_secret_for_tests",
 };
-const CONTROLLED = ["NODE_ENV", "DEBUG_TOKEN", "DEBUG_API", "ENFORCE_HTTPS", "FRONTEND_URLS"];
+const CONTROLLED = ["NODE_ENV", "DEBUG_TOKEN", "DEBUG_API", "ENFORCE_HTTPS", "FRONTEND_URLS", "ALLOW_LOCAL_ORIGINS"];
 
 async function startApp(env = {}) {
   for (const key of CONTROLLED) delete process.env[key];

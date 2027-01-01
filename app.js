@@ -169,8 +169,10 @@ const allowedOrigins = new Set(
     )
     // Normalize and dedupe
     .map((s) => s.replace(/\/+$/, ""))
-    // Outside development no local origin is allowed, even if configured.
-    .filter((s) => isDevelopment || !LOCAL_ORIGIN.test(s)),
+    // Outside development no local origin is allowed, even if configured in
+    // FRONTEND_URL(S); ALLOW_LOCAL_ORIGINS=1 is the only exception.
+    .filter((s) => isDevelopment || !LOCAL_ORIGIN.test(s))
+    .concat(LOCAL_TEST_ORIGINS),
 );
 
 // Dynamic CORS middleware: reflect the incoming Origin when allowed.

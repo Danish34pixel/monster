@@ -181,6 +181,18 @@ test("O-10: with nothing configured, production allows no browser origin", async
   });
 });
 
+test("O-10: ALLOW_LOCAL_ORIGINS=1 allows only the two local dev servers and no debug routes", async () => {
+  await withApp({ NODE_ENV: "production", ALLOW_LOCAL_ORIGINS: "1" }, async (target) => {
+    const allowed = ["http://localhost:5173", "http://localhost:8081"];
+    for (const origin of LOCAL) {
+      const expected = allowed.includes(origin) ? origin : null;
+      assert.equal(await allowOrigin(target, origin), expected, origin);
+      assert.equal(await allowOrigin(target, origin, "OPTIONS"), expected, origin);
+    }
+    assert.equal((await target.request("/api/debug/users")).status, 404);
+  });
+});
+
 test("O-10: development still allows local origins", async () => {
   await withApp({ NODE_ENV: "development" }, async (target) => {
     for (const origin of LOCAL) assert.equal(await allowOrigin(target, origin), origin);
