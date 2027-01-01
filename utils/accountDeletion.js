@@ -27,6 +27,7 @@ const billingSummary = (s) => ({
   subscriptionIds: [...new Set([s.maintenanceSubscriptionId, ...(s.maintenanceSubscriptionIds || [])].filter(Boolean))],
   maintenanceNextDueDate: s.maintenanceNextDueDate,
   credit: s.maintenanceCredit,
+  overduePayments: (s.overdueOrders || []).filter((o) => o.paymentId),
 });
 
 // A subscription in one of these states can never charge again.
@@ -97,7 +98,7 @@ async function deleteAccount(account) {
   if (!stockist) throw refusal(409, "An auto-pay change is in progress. Please try again in a minute.");
   try {
     await assertNothingCanCharge(stockist);
-    if (stockist.registrationPaymentId || stockist.maintenanceSubscriptionId) {
+    if (stockist.registrationPaymentId || stockist.maintenanceSubscriptionId || (stockist.overdueOrders || []).length) {
       // Waited for: without this record the account is not deleted.
       await EventLog.create({
         userId: id,

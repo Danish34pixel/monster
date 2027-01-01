@@ -15,6 +15,7 @@ const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Stockist = require("../models/Stockist");
 const { getPlan } = require("../config/subscriptionPlans");
+const { addCalendarMonthsIST, IST_OFFSET_MS } = require("../config/stockistBilling");
 const { logEvent } = require("../utils/eventLog");
 
 const DAY = 86400000;
@@ -48,6 +49,12 @@ function isWithheld(adj) {
 async function isLost(paymentId) {
   const adj = await PaymentAdjustment.findOne({ paymentId }).lean();
   return Boolean(adj?.disputes?.some((d) => d.status === "lost"));
+}
+
+// Still being decided: the money may yet stay with us, so do not charge again.
+async function isDisputed(paymentId) {
+  const adj = await PaymentAdjustment.findOne({ paymentId }).lean();
+  return Boolean(adj && isWithheld(adj) && adj.amountRefunded < adj.amount && !adj.disputes.some((d) => d.status === "lost"));
 }
 
 async function record({ paymentId, event, eventId, dispute }) {
@@ -168,12 +175,27 @@ function monthBefore(date) {
   return new Date(ist.getTime() - 19800000);
 }
 
+const monthIndexIST = (date) => {
+  const ist = new Date(date.getTime() + IST_OFFSET_MS);
+  return ist.getUTCFullYear() * 12 + ist.getUTCMonth();
+};
+
+// Where a one-time overdue payment leaves the due date once it is taken back or
+// returned. Whole calendar months, so due dates stay on the 1st. Restoring never
+// undoes what was paid in the meantime.
+function overdueDueDate(entry, due, withheld) {
+  if (!withheld) return entry.withheldDue > due ? entry.withheldDue : due;
+  if (due <= entry.paidThrough) return entry.dueBefore;
+  return addCalendarMonthsIST(due, monthIndexIST(entry.dueBefore) - monthIndexIST(entry.paidThrough));
+}
+
 async function syncStockist(paymentId, withheld) {
   const s = await Stockist.findOne({
     $or: [
       { registrationPaymentId: paymentId },
       { maintenancePaymentIds: paymentId },
       { "maintenanceCharges.paymentId": paymentId },
+      { "overdueOrders.paymentId": paymentId },
       { withheldPaymentIds: paymentId },
     ],
   }).lean();
@@ -183,12 +205,22 @@ async function syncStockist(paymentId, withheld) {
   const filter = { _id: s._id, withheldPaymentIds: withheld ? { $ne: paymentId } : paymentId };
   const update = { $set: {}, [withheld ? "$addToSet" : "$pull"]: { withheldPaymentIds: paymentId } };
   const charge = (s.maintenanceCharges || []).find((c) => c.paymentId === paymentId);
+  const overdue = (s.overdueOrders || []).find((o) => o.paymentId === paymentId);
+  const options = {};
   const isMaintenance = Boolean(charge) || (s.maintenancePaymentIds || []).includes(paymentId);
 
   if (s.registrationPaymentId === paymentId) {
     filter.registrationPaymentId = paymentId;
     update.$set.registrationFeeStatus = withheld ? "unpaid" : "paid";
     if (withheld) update.$inc = { tokenVersion: 1 }; // sign out open sessions
+  } else if (overdue && s.maintenanceNextDueDate) {
+    const due = s.maintenanceNextDueDate;
+    filter.maintenanceNextDueDate = due;
+    update.$set.maintenanceNextDueDate = overdueDueDate(overdue, due, withheld);
+    if (withheld) {
+      update.$set["overdueOrders.$[o].withheldDue"] = due;
+      options.arrayFilters = [{ "o.paymentId": paymentId }];
+    }
   } else if (isMaintenance && s.maintenanceNextDueDate) {
     const due = s.maintenanceNextDueDate;
     // Charges credited before this ledger existed count as one month.
@@ -199,7 +231,7 @@ async function syncStockist(paymentId, withheld) {
   }
   if (!Object.keys(update.$set).length) delete update.$set;
 
-  const result = await Stockist.updateOne(filter, update);
+  const result = await Stockist.updateOne(filter, update, options);
   if (result.modifiedCount === 1) {
     logEvent(s._id, "Stockist", withheld ? "payment_access_withheld" : "payment_access_restored", { paymentId });
   }
@@ -251,4 +283,4 @@ async function handleAdjustmentEvent(event, eventId) {
   return { paymentId, orderId: adj.orderId, withheld: isWithheld(adj) };
 }
 
-module.exports = { isAdjustmentEvent, handleAdjustmentEvent, syncAccess, isWithheld, isLost };
+module.exports = { isAdjustmentEvent, handleAdjustmentEvent, syncAccess, isWithheld, isLost, isDisputed };

@@ -36,6 +36,27 @@ async function missingIndexes(models = loadModels()) {
   return missing;
 }
 
+// How many values occur more than once for a unique index that is missing. Reads
+// only, and returns a count, never the values (they can be e-mail addresses).
+async function duplicateCount(model, keys) {
+  const declared = model.schema.indexes().find(([k]) => JSON.stringify(k) === JSON.stringify(keys));
+  const fields = Object.keys(keys);
+  // A sparse index leaves out documents that have none of its fields.
+  const match = declared && declared[1] && declared[1].sparse ? { $or: fields.map((f) => ({ [f]: { $exists: true } })) } : {};
+  const [row] = await model.collection
+    .aggregate(
+      [
+        { $match: match },
+        { $group: { _id: Object.fromEntries(fields.map((f, i) => [`k${i}`, { $ifNull: [`$${f}`, null] }])), n: { $sum: 1 } } },
+        { $match: { n: { $gt: 1 } } },
+        { $count: "duplicates" },
+      ],
+      { allowDiskUse: true },
+    )
+    .toArray();
+  return row ? row.duplicates : 0;
+}
+
 // Startup check: reads only, never stops the server.
 async function reportMissingIndexes() {
   try {
@@ -50,4 +71,4 @@ async function reportMissingIndexes() {
   }
 }
 
-module.exports = { loadModels, applyIndexPolicy, missingIndexes, reportMissingIndexes };
+module.exports = { loadModels, applyIndexPolicy, missingIndexes, duplicateCount, reportMissingIndexes };

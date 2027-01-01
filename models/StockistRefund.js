@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 
-// One row per stale (replaced-subscription) maintenance charge that needs
-// reconciliation. `paymentId` is UNIQUE, which is what makes refund requests
+// One row per maintenance payment that must go back: a stale charge of a replaced
+// subscription, or a one-time overdue payment that arrived when nothing was due. `paymentId` is UNIQUE, which is what makes refund requests
 // idempotent: a duplicate webhook can never create a second row, so it can
 // never trigger a second refund.
 const StockistRefundSchema = new mongoose.Schema(
@@ -23,7 +23,7 @@ const StockistRefundSchema = new mongoose.Schema(
       enum: ["pending", "processed", "failed", "not_eligible"],
       required: true,
     },
-    reason: { type: String, trim: true },
+    reason: { type: String, trim: true }, // why it is not eligible, or why it is refunded
     razorpayRefundId: { type: String, trim: true },
     razorpayRefundStatus: { type: String, trim: true },
     // Set atomically when a refund request is claimed; guards concurrent callers.

@@ -520,13 +520,12 @@ test("a charge during the credited months is refused as early", async () => {
   assert.deepEqual((await load(s)).maintenanceNextDueDate, day("2091-09-01"));
 });
 
-// KNOWN LIMIT, see docs/NEW_STOCKIST_FIRST_PAYMENT_DATE_FIX.md: an overdue month is
-// collected at once, so Razorpay's cycle then follows the day auto-pay was set up.
-test("auto-pay set up after the due date charges the overdue month immediately", async () => {
+test("auto-pay cannot be set up while a month is overdue (flow: stockistOverduePayment.test.js)", async () => {
   const s = await fresh(new Date(Date.now() - 200 * DAY));
-  await subscribe(s);
-  assert.equal(rz.created.length, 1);
-  assert.equal(rz.created[0].start_at, undefined);
+  const r = await subscribe(s);
+  assert.equal(r.status, 409);
+  assert.equal(r.body.overduePaymentRequired, true);
+  assert.equal(rz.created.length, 0);
 });
 
 test("the overdue sign-in reply and the billing audit use the same first payment date", async () => {

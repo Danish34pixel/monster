@@ -96,6 +96,8 @@ Expected dates are written by hand from the business rule. One test also checks 
 
 ## 7. Remaining issues and deployment prerequisites
 
+**Resolved later with option 3: see `OVERDUE_MAINTENANCE_PAYMENT.md`.** The original note follows.
+
 **Decision needed: auto-pay set up after the due date.** If someone due on 1 June authorises on 10 June, the overdue month is charged at once, as before, because that payment is what restores access. Razorpay is then expected to renew on the 10th, **so later payments for that person would not be on the 1st**. Options:
 
 1. Keep it: no lost payment, but those accounts renew on another day.

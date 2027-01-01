@@ -12,6 +12,7 @@
     "dev": "nodemon server.js",
     "worker": "node workers/emailWorker.js",
     "preflight": "node scripts/preflight.js",
+    "razorpay:test": "node scripts/razorpayTestMode.js",
     "db:indexes": "node scripts/databaseIndexes.js",
     "security:test": "powershell -ExecutionPolicy Bypass -File scripts/prod_readiness_e2e.ps1"
   },

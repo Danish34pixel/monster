@@ -280,6 +280,15 @@ test("production does not build indexes by itself; missing unique ones are found
   const logs = await captureLogs(() => indexes.reportMissingIndexes());
   assert.match(logs.named("database.unique_index_missing")[0].missing.join(), /Payment \{"razorpayPaymentId":1\}/);
   assert.deepEqual(await names(), before);
+  // Duplicates are counted, and creating the index then fails without touching them.
+  const key = { razorpayPaymentId: 1 };
+  const rows = ["a", "b", "c", "d"].map((x, i) => ({ razorpayOrderId: `idx_${x}`, ...(i < 2 ? { razorpayPaymentId: "pay_same" } : {}) }));
+  await Payment.collection.insertMany(rows);
+  assert.equal(await indexes.duplicateCount(Payment, key), 1, "missing values are allowed by a sparse index");
+  await assert.rejects(Payment.createIndexes(), { code: 11000 });
+  assert.equal(await Payment.collection.countDocuments({ razorpayOrderId: /^idx_/ }), 4);
+  await Payment.collection.deleteMany({ razorpayOrderId: /^idx_/ });
+  assert.equal(await indexes.duplicateCount(Payment, key), 0);
   await Payment.createIndexes();
   assert.equal((await indexes.missingIndexes([Payment])).length, 0);
 });

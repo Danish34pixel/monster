@@ -50,10 +50,10 @@ If `.env` has values the shell cannot read (spaces, `&`), use your database prov
 
 ### Check, without restarting
 
-    node --env-file=.env scripts/preflight.js
+    npm run preflight
     npm run db:indexes
 
-Stop if preflight fails. `db:indexes` only reads; exit code 2 means indexes are missing. To create them, at a quiet time and after a backup:
+Stop if preflight fails. `db:indexes` only reads; exit code 2 means indexes are missing, and it counts duplicates that would block a unique one. To create them, at a quiet time and after a backup:
 
     npm run db:indexes -- --create
 

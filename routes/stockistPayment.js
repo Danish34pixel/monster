@@ -67,6 +67,9 @@ router.use(requireStockistPaymentToken);
 router.get("/status", c.getStatus);
 router.post("/registration/order", paymentLimiter, c.createRegistrationOrder);
 router.post("/registration/verify", paymentLimiter, c.verifyRegistration);
+router.get("/overdue/status", c.getOverdueStatus);
+router.post("/overdue/order", paymentLimiter, c.createOverdueOrder);
+router.post("/overdue/verify", paymentLimiter, c.verifyOverduePayment);
 router.post("/autopay/subscription", paymentLimiter, c.createAutopaySubscription);
 router.post("/autopay/verify", paymentLimiter, c.verifyAutopay);
 

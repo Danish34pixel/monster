@@ -63,8 +63,8 @@ before `STOCKIST_BILLING_START`. If they are complete on a 1st, that day counts.
 
 - Days between completion and that 1st are free. Grace (7 days) starts on the due date.
 - Credit from a previous Rs.100 fee covers the first two of these 1sts: registered 10 Jan 2027 -> credit 1 June and 1 July, first payment 1 August.
-- **Set up late:** if the due date has passed when auto-pay is authorised, that month is charged at once. Razorpay is then expected
-  to renew on that day of the month, not on the 1st. See `NEW_STOCKIST_FIRST_PAYMENT_DATE_FIX.md`, section 7.
+- **Overdue:** the stockist first pays Rs.50 once, then sets up auto-pay, which starts on the next 1st. Auto-pay cannot be set up
+  while a month is overdue, or in the last 15 minutes before the due date. See `OVERDUE_MAINTENANCE_PAYMENT.md`.
 
 Existing subscribers stay on Rs.100/month (`RAZORPAY_STOCKIST_PLAN_ID`). A verified, previously paid Rs.100 fee becomes credit for two months,
 applied only where the stockist has no subscription yet; otherwise it is shown as on hold.

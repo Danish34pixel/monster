@@ -7,7 +7,7 @@ $env:PORT = '5055'
 # server.js otherwise loads .env, which replaces the values above: this script
 # would then create its test accounts in the real database.
 $env:NO_ENV_FILE = '1'
-if ((Get-Content -Raw 'server.js') -notmatch 'NO_ENV_FILE') { throw 'server.js would load .env; refusing to run' }
+if ((Get-Content -Raw 'config/loadEnv.js') -notmatch 'process\.env\.NO_ENV_FILE === "1"') { throw 'server.js would load .env; refusing to run' }
 $env:CLOUDINARY_CLOUD_NAME = ''
 $env:CLOUDINARY_API_KEY = ''
 $env:CLOUDINARY_API_SECRET = ''

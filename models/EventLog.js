@@ -33,6 +33,10 @@ const eventLogSchema = new mongoose.Schema(
         "stockist_replacement_completed",
         "stockist_replacement_failed",
         "stockist_early_charge",
+        // One-time payment of an overdue month.
+        "stockist_overdue_paid",
+        "stockist_overdue_waived",
+        "stockist_overdue_not_due",
         // Previously paid registration fee, used as maintenance credit.
         "stockist_credit_granted",
         "stockist_credit_applied",

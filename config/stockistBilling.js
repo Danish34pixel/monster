@@ -67,6 +67,9 @@ function nextFirstOfMonthIST(date) {
   return new Date(t <= thisFirst ? thisFirst : Date.UTC(y, m + 1, 1) - IST_OFFSET_MS);
 }
 
+// The 1st (00:00 IST) strictly after `date`.
+const firstOfNextMonthIST = (date) => nextFirstOfMonthIST(new Date(new Date(date).getTime() + 1));
+
 // First maintenance due date for a stockist who just registered: one month
 // after registration, never before the billing start, and always on a 1st
 // (00:00 IST) so every stockist is billed on the same monthly calendar.
@@ -139,16 +142,37 @@ function maintenanceDueDate(s) {
   return first && (!stored || stored < first) ? first : stored;
 }
 
+// The date a new-policy stockist's auto-pay must start: the due date, or the
+// next 1st when a stored due date is not a 1st. May be in the past (overdue).
+const autopayStartDate = (s) => nextFirstOfMonthIST(effectiveDueDate(maintenanceDueDate(s)));
+
+// Splits an overdue stretch, for a payment made at `paidAt`: that one payment
+// covers the current period, up to the next 1st; every earlier period is waived.
+// Due 1 June, paid 10 August -> waived 1 June and 1 July, covered to 1 September.
+function settleOverdue(dueDate, paidAt) {
+  const periods = [];
+  for (let start = new Date(dueDate); start <= paidAt; start = firstOfNextMonthIST(start)) periods.push(start);
+  return { paidThrough: firstOfNextMonthIST(paidAt), waivedPeriods: periods.slice(0, -1) };
+}
+
+// Maintenance that a new-policy stockist owes and must pay by a one-time payment,
+// or null (see docs/OVERDUE_MAINTENANCE_PAYMENT.md).
+function overdueMaintenance(s, now = new Date()) {
+  if (!paymentsEnabled() || !isNewPolicy(s) || !s.maintenanceRequired || s.registrationFeeStatus !== "paid") return null;
+  const dueDate = effectiveDueDate(maintenanceDueDate(s));
+  if (dueDate > now) return null;
+  return { amountPaise: NEW_MAINTENANCE_FEE_PAISE, dueDate, ...settleOverdue(dueDate, now) };
+}
+
 // True when a new-policy stockist's unpaid Rs.50 subscription would charge before
 // the (still future) due date, e.g. one created under the earlier same-day rule.
 // Previous-price subscriptions are never judged here.
 function newPolicyChargesEarly(s, sub, nowMs = Date.now()) {
   if (!isNewPolicy(s) || !sub || Number(sub.paid_count) > 0) return false;
   if (sub.plan_id && sub.plan_id === process.env.RAZORPAY_STOCKIST_PLAN_ID) return false;
-  const due = effectiveDueDate(maintenanceDueDate(s)).getTime();
-  if (due <= nowMs) return false;
+  if (effectiveDueDate(maintenanceDueDate(s)).getTime() <= nowMs) return false;
   const chargeAt = (Number(sub.charge_at || sub.start_at) || 0) * 1000;
-  return chargeAt < due - 60 * 1000; // no date at all = charged when authorised
+  return chargeAt < autopayStartDate(s).getTime() - 60 * 1000; // no date at all = charged when authorised
 }
 
 // What the previous registration fee is worth to this stockist, or null.
@@ -267,6 +291,10 @@ module.exports = {
   firstPaymentDate,
   maintenanceDueDate,
   newPolicyChargesEarly,
+  autopayStartDate,
+  overdueMaintenance,
+  settleOverdue,
+  firstOfNextMonthIST,
   creditSummary,
   GRACE_DAYS,
   IST_OFFSET_MS,

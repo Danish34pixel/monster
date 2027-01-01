@@ -4,13 +4,13 @@ The server reads the **first** file that exists: `config.env`, then `.env`, besi
 
 Check the configuration without showing any value:
 
-    node --env-file=.env scripts/preflight.js
+    npm run preflight
 
 To see whether one name is set:
 
     node --env-file=.env -e 'console.log(Boolean(process.env.RAZORPAY_KEY_SECRET))'
 
-Plain `npm run preflight` does not read `.env`; it checks only variables that are already set.
+Preflight reads the same file as the server and names it in its first line. With `NO_ENV_FILE=1`, both use only variables that are already set.
 
 ## Required in production
 

@@ -1,5 +1,12 @@
-// Run before a deploy, with the production environment loaded:
-//   node --env-file=.env scripts/preflight.js
+// Run before a deploy, on the server:  npm run preflight
+// Reads the same file as server.js (config.env, else .env) and prints no values.
+// NO_ENV_FILE=1 checks only the variables already set.
+const { loadEnv } = require("../config/loadEnv");
+
+const envFile = loadEnv();
+console.log(envFile.path ? `Checking ${envFile.path}` : "No env file read; checking the variables already set.");
+if (envFile.existing.length > 1) console.warn("Ignored, because the server reads only the first file:", envFile.existing.slice(1).join(", "));
+
 const { checkEnvironment } = require("../config/environment");
 
 const { errors, deployProblems } = checkEnvironment();

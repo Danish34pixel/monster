@@ -110,7 +110,7 @@ test("required production settings are validated", () => {
 test("preflight fails on a bad production environment", () => {
   const { spawnSync } = require("node:child_process");
   const base = {
-    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+    PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NO_ENV_FILE: "1", // never the real .env
     NODE_ENV: "production", MONGO_URI: "mongodb://127.0.0.1:1/x", JWT_SECRET: "a".repeat(40),
     JWT_REFRESH_SECRET: "b".repeat(40), FRONTEND_URL: "https://meditrap.example", BACKEND_URL: "https://api.meditrap.example",
     RAZORPAY_WEBHOOK_SECRET: "s", RAZORPAY_KEY_ID: "k", RAZORPAY_KEY_SECRET: "k", CLOUDINARY_CLOUD_NAME: "c", CLOUDINARY_API_KEY: "c",
@@ -120,6 +120,33 @@ test("preflight fails on a bad production environment", () => {
   assert.equal(run(base), 0);
   assert.equal(run({ ...base, NODE_ENV: "development" }), 1);
   assert.equal(run({ ...base, FRONTEND_URL: "" }), 1);
+});
+
+test("server and preflight load the same env file: config.env, else .env, replacing stale values", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const { spawnSync } = require("node:child_process");
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "meditrap-env-"));
+  const load = (env = {}) => {
+    const script = `const r = require("./config/loadEnv").loadEnv({ dirs: [process.argv[1]] });
+      console.log(JSON.stringify([r.path && require("path").basename(r.path), process.env.SAMPLE || null, r.existing.length]));`;
+    const out = spawnSync(process.execPath, ["-e", script, dir], {
+      cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ...env },
+    });
+    return JSON.parse(out.stdout.trim());
+  };
+  try {
+    assert.deepEqual(load(), [null, null, 0]);
+    fs.writeFileSync(path.join(dir, ".env"), "SAMPLE=from-dotenv\n");
+    assert.deepEqual(load(), [".env", "from-dotenv", 1]);
+    assert.deepEqual(load({ SAMPLE: "stale" }), [".env", "from-dotenv", 1]);
+    assert.deepEqual(load({ SAMPLE: "kept", NO_ENV_FILE: "1" }), [null, "kept", 0]);
+    fs.writeFileSync(path.join(dir, "config.env"), "SAMPLE=from-config\n");
+    assert.deepEqual(load(), ["config.env", "from-config", 2]);
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+  for (const file of ["server.js", "scripts/preflight.js"]) assert.match(read(file), /= loadEnv\(\);/, file);
 });
 
 test("server.js validates the environment before loading the application", () => {

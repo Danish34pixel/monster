@@ -143,6 +143,31 @@ const StockistSchema = new mongoose.Schema(
       type: [new mongoose.Schema({ paymentId: String, grantedMs: Number }, { _id: false })],
       default: undefined,
     },
+    // One-time Rs.50 payments for an overdue month, one entry per Razorpay order.
+    // Separate from the recurring charges above. paymentId and the fields after
+    // it are set together, once, when the captured payment is verified.
+    overdueOrders: {
+      type: [
+        new mongoose.Schema(
+          {
+            orderId: String,
+            amountPaise: Number,
+            createdAt: Date,
+            paymentId: String,
+            paidAt: Date,
+            dueBefore: Date, // the due date this payment settled
+            paidThrough: Date, // the 1st it moved the due date to
+            // Start of each earlier unpaid period waived by this payment. Void
+            // while the payment is refunded or disputed.
+            waivedPeriods: { type: [Date], default: undefined },
+            waivedPaise: Number,
+            withheldDue: Date, // due date just before a refund or dispute took it back
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
+    },
     // Payments currently refunded or disputed.
     withheldPaymentIds: { type: [{ type: String }], default: undefined },
   },

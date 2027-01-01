@@ -12,6 +12,9 @@ const {
   firstPaymentDate,
   maintenanceDueDate,
   newPolicyChargesEarly,
+  autopayStartDate,
+  overdueMaintenance,
+  settleOverdue,
   isNewPolicy,
   monthlyFeePaise,
   creditSummary,
@@ -70,14 +73,50 @@ async function checkNewPlan(planId) {
   return "ok";
 }
 
-// Razorpay start_at for the next subscription, or undefined to charge as soon
-// as it is authorised (only when the due date has passed).
-function startAtFor(s) {
-  if (!isNewPolicy(s)) return subscriptionStartAtSeconds(s.maintenanceNextDueDate);
-  const due = effectiveDueDate(maintenanceDueDate(s)).getTime();
+// Razorpay needs start_at in the future, and the stockist needs time to authorise.
+const AUTOPAY_MIN_LEAD_MS = 15 * 60 * 1000;
+
+// When the next subscription must start: { startAt } in Unix seconds, or
+// { refused } when it cannot be created now. Under the new policy startAt is
+// always a 1st, 00:00 IST, and is never left out or moved. Under the previous
+// policy it may be undefined: an overdue month is charged once authorised.
+function autopaySchedule(s) {
+  if (!isNewPolicy(s)) return { startAt: subscriptionStartAtSeconds(s.maintenanceNextDueDate) };
   const now = Date.now();
-  // A free period that ends within minutes is pushed later, never brought forward.
-  return due > now ? Math.ceil(Math.max(due, now + 15 * 60 * 1000) / 1000) : undefined;
+  if (effectiveDueDate(maintenanceDueDate(s)).getTime() <= now) return { refused: "overdue" };
+  const start = autopayStartDate(s).getTime();
+  return start - now < AUTOPAY_MIN_LEAD_MS ? { refused: "too_close" } : { startAt: start / 1000 };
+}
+
+const SCHEDULE_REFUSED = {
+  overdue: {
+    status: 409,
+    json: {
+      success: false,
+      overduePaymentRequired: true,
+      message: "Please pay your overdue maintenance first. You can set up auto-pay right after that.",
+    },
+  },
+  too_close: {
+    status: 409,
+    json: {
+      success: false,
+      retryable: true,
+      message: "Your maintenance falls due in a few minutes, which is too soon to schedule auto-pay. Please try again shortly after midnight.",
+    },
+  },
+};
+
+// A never-authorised subscription can only be offered again if it still starts on the right day.
+const startsOnSchedule = (s, sub) => !isNewPolicy(s) || Number(sub.start_at) === autopaySchedule(s).startAt;
+
+// Creates a subscription and makes sure Razorpay kept the start date we asked for.
+async function createSubscription(body) {
+  const made = await providerCall(() => getRazorpay().subscriptions.create(body));
+  if (!made.ok || !body.start_at || !made.value.start_at || Number(made.value.start_at) === body.start_at) return made;
+  console.error("[stockist-payment] Razorpay changed start_at; subscription not used:", made.value.id);
+  await cancelAndConfirm(made.value.id).catch(() => null);
+  return { ok: false, unavailable: true };
 }
 
 // ---------------------------------------------------------------- helpers
@@ -122,6 +161,8 @@ function billingSummary(s) {
   const credit = creditSummary(s);
   const registeredAt = parseDate(s.registrationPaidAt) || parseDate(s.createdAt);
   const creditMonths = credit && credit.state !== "on_hold" ? credit.schedule.length : 0;
+  const owed = overdueMaintenance(s);
+  const lastPaidTimes = [s.lastMaintenancePaidAt, ...settledOverdue(s).map((o) => o.paidAt)].filter(Boolean).map((d) => new Date(d).getTime());
   return {
     billingEnabled: paymentsEnabled(),
     newPolicy,
@@ -143,8 +184,12 @@ function billingSummary(s) {
     maintenanceAutopay: s.maintenanceAutopay || "none",
     // Authorization (maintenanceAutopay) and payment (lastMaintenancePaidAt /
     // maintenanceNextDueDate) are deliberately separate facts.
-    lastMaintenancePaidAt: s.lastMaintenancePaidAt || null,
+    // The latest recurring or one-time payment.
+    lastMaintenancePaidAt: lastPaidTimes.length ? new Date(Math.max(...lastPaidTimes)) : null,
     maintenanceNextDueDate: state.dueDate || maintenanceDueDate(s) || null,
+    // Must be paid once, by itself, before auto-pay can be set up.
+    overdue: owed && { amount: owed.amountPaise / 100, dueDate: owed.dueDate, paidThrough: owed.paidThrough, waivedPeriods: owed.waivedPeriods },
+    nextRecurringDate: newPolicy && state.required ? (owed ? owed.paidThrough : autopayStartDate(s)) : null,
     graceDays: GRACE_DAYS,
     registrationDue: state.registrationDue,
     inGrace: state.inGrace,
@@ -178,19 +223,20 @@ function knownOrderIds(s) {
 }
 
 /**
- * Validates a Razorpay payment object against the registration-fee rules.
+ * Validates a Razorpay payment object against the registration-fee rules
+ * (or another exact amount, for a one-time overdue payment).
  * Returns { ok:true } or { ok:false, code, message, retryable }.
  * `retryable` = the payment may still become valid (e.g. authorized but not
  * yet captured), so the caller should not treat it as a permanent rejection.
  */
-function checkRegistrationPayment(payment, allowedOrderIds) {
+function checkRegistrationPayment(payment, allowedOrderIds, amountPaise = REGISTRATION_FEE_PAISE) {
   if (!payment || typeof payment !== "object") {
     return { ok: false, code: "no_payment", message: "Payment not found." };
   }
   if (!payment.order_id || !allowedOrderIds.has(payment.order_id)) {
     return { ok: false, code: "order_mismatch", message: "Payment does not belong to this registration." };
   }
-  if (Number(payment.amount) !== REGISTRATION_FEE_PAISE) {
+  if (Number(payment.amount) !== amountPaise) {
     return { ok: false, code: "amount_mismatch", message: "Payment amount is incorrect." };
   }
   if (String(payment.currency || "").toUpperCase() !== "INR") {
@@ -239,13 +285,193 @@ async function applyRegistrationPaid(stockistId, orderId, paymentId) {
 }
 
 // Looks for a valid captured payment among those Razorpay holds for an order.
-async function findCapturedPaymentForOrder(orderId) {
+async function findCapturedPaymentForOrder(orderId, amountPaise) {
   const r = await providerCall(() => getRazorpay().orders.fetchPayments(orderId));
   if (!r.ok) return r;
   const items = (r.value && r.value.items) || [];
   const allowed = new Set([orderId]);
-  const good = items.find((p) => checkRegistrationPayment(p, allowed).ok);
-  return { ok: true, payment: good || null };
+  const good = items.find((p) => checkRegistrationPayment(p, allowed, amountPaise).ok);
+  return { ok: true, payment: good || null, confirming: items.some((p) => p.order_id === orderId && p.status === "authorized") };
+}
+
+// ------------------------------------------ one-time payment of an overdue month
+
+const settledOverdue = (s) => (s.overdueOrders || []).filter((o) => o.paymentId);
+const overdueOrder = (s, orderId) => (s.overdueOrders || []).find((o) => o.orderId === orderId);
+
+// True when a one-time payment already covers the day a recurring charge was made.
+const coveredByOverduePayment = (s, atMs) =>
+  settledOverdue(s).some((o) => !(s.withheldPaymentIds || []).includes(o.paymentId) && atMs >= o.dueBefore && atMs < o.paidThrough);
+
+// Money that arrived when no month was owed goes back, at most once.
+async function refundNotDue(stockistId, orderId, payment) {
+  let rec;
+  try {
+    rec = await StockistRefund.create({
+      paymentId: payment.id, stockistId, amount: payment.amount, currency: payment.currency,
+      status: "pending", reason: "overdue_payment_not_due",
+    });
+    logEvent(stockistId, "Stockist", "stockist_overdue_not_due", { paymentId: payment.id, orderId });
+  } catch (e) {
+    if (!(e && e.code === 11000)) throw e;
+    rec = await StockistRefund.findOne({ paymentId: payment.id });
+  }
+  if (rec && rec.status === "pending") await attemptRefund(rec); // claim makes duplicates a no-op
+}
+
+/**
+ * Settles an overdue month with a payment already VERIFIED against Razorpay. The
+ * order entry and the due date change in one conditional update, so the browser,
+ * the webhook and any replay can race: exactly one of them applies it.
+ * Returns "paid", "already", "not_due" (refunded) or "refused".
+ */
+async function applyOverduePayment(stockistId, orderId, payment) {
+  const paidAt = new Date((Number(payment.created_at) || 0) * 1000 || Date.now());
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const s = await Stockist.findById(stockistId);
+    const entry = s && overdueOrder(s, orderId);
+    if (!entry || (s.withheldPaymentIds || []).includes(payment.id)) return "refused";
+    if (entry.paymentId === payment.id) return "already";
+    const dueBefore = effectiveDueDate(maintenanceDueDate(s));
+    if (entry.paymentId || dueBefore > paidAt) {
+      await refundNotDue(s._id, orderId, payment);
+      return "not_due";
+    }
+    const { paidThrough, waivedPeriods } = settleOverdue(dueBefore, paidAt);
+    const waivedPaise = waivedPeriods.length * NEW_MAINTENANCE_FEE_PAISE;
+    const done = await Stockist.updateOne(
+      {
+        _id: s._id,
+        maintenanceNextDueDate: s.maintenanceNextDueDate || null,
+        overdueOrders: { $elemMatch: { orderId, paymentId: null } },
+        withheldPaymentIds: { $ne: payment.id },
+      },
+      {
+        $set: {
+          maintenanceNextDueDate: paidThrough,
+          "overdueOrders.$[o].paymentId": payment.id,
+          "overdueOrders.$[o].paidAt": paidAt,
+          "overdueOrders.$[o].dueBefore": dueBefore,
+          "overdueOrders.$[o].paidThrough": paidThrough,
+          "overdueOrders.$[o].waivedPeriods": waivedPeriods,
+          "overdueOrders.$[o].waivedPaise": waivedPaise,
+        },
+      },
+      { arrayFilters: [{ "o.orderId": orderId }] },
+    );
+    if (done.modifiedCount === 1) {
+      logEvent(s._id, "Stockist", "stockist_overdue_paid", { orderId, paymentId: payment.id, dueBefore, paidThrough });
+      if (waivedPeriods.length) {
+        logEvent(s._id, "Stockist", "stockist_overdue_waived", {
+          orderId, paymentId: payment.id, periods: waivedPeriods, amountPaise: waivedPaise, actor: "system", reason: "single_overdue_payment_policy",
+        });
+      }
+      await adjustments.syncAccess(payment.id); // a refund or dispute may have arrived first
+      return "paid";
+    }
+  }
+  throw new Error("account is busy"); // the webhook is retried by Razorpay
+}
+
+// Why a one-time payment must not be taken now: Razorpay may still collect the
+// same month through the current subscription. Null when it cannot.
+async function overduePaymentBlocker(cur) {
+  const refuse = (message, extra) => ({ status: 409, json: { success: false, message, ...extra } });
+  if (!cur.maintenanceSubscriptionId) return null;
+  const f = await providerCall(() => getRazorpay().subscriptions.fetch(cur.maintenanceSubscriptionId));
+  if (!f.ok) {
+    if (!f.unavailable) return null; // Razorpay does not know it
+    return { status: 502, json: { success: false, retryable: true, message: "Could not reach the payment provider. Please try again in a moment." } };
+  }
+  const sub = f.value || {};
+  if (["created", "halted", "cancelled", "completed", "expired"].includes(sub.status)) return null;
+  if (sub.status === "pending") {
+    return refuse("Your latest auto-pay charge is still being retried. Please check again later.", { pending: true, retryable: true });
+  }
+  if (sub.status === "paused") return refuse("Your auto-pay is paused. Please contact support to resume it.", { paused: true });
+  // Authorised, never charged, and first charging on a later date: not this month.
+  const startsLater = !(Number(sub.paid_count) > 0) && nextChargeSeconds(sub) * 1000 > Date.now();
+  if (startsLater && (sub.status === "authenticated" || sub.status === "active")) return null;
+  return refuse("Auto-pay is already enabled and your maintenance is charged automatically. Access resumes shortly after it succeeds. If it does not, please contact support.", { autopayActive: true });
+}
+
+// Runs while the subscription claim is held, so one stockist never gets two orders.
+async function prepareOverdueOrder(cur) {
+  const nothingDue = async (extra) => {
+    const fresh = (await Stockist.findById(cur._id)) || cur;
+    return { status: 200, json: { success: true, paymentRequired: false, message: "No maintenance payment is overdue.", ...extra, data: billingSummary(fresh) } };
+  };
+  const unavailable = { status: 502, json: { success: false, retryable: true, message: "Could not reach the payment provider. Please try again in a moment." } };
+  const owed = overdueMaintenance(cur);
+  if (!owed) return nothingDue();
+
+  const withheld = new Set(cur.withheldPaymentIds || []);
+  for (const o of settledOverdue(cur)) {
+    if (withheld.has(o.paymentId) && (await adjustments.isDisputed(o.paymentId))) {
+      return { status: 403, json: { success: false, message: "Your last maintenance payment is under dispute. Please contact support." } };
+    }
+  }
+
+  // Reuse the order that is still open; if it was paid meanwhile, settle it.
+  const open = (cur.overdueOrders || []).filter((o) => !o.paymentId).pop();
+  let orderId = null;
+  if (open) {
+    const existing = await providerCall(() => getRazorpay().orders.fetch(open.orderId));
+    if (!existing.ok && existing.unavailable) return unavailable;
+    const o = existing.ok ? existing.value : null;
+    if (o && o.id === open.orderId && Number(o.amount) === owed.amountPaise && o.currency === "INR") {
+      const found = await findCapturedPaymentForOrder(o.id, owed.amountPaise);
+      if (!found.ok) return unavailable;
+      if (found.payment) {
+        const result = await applyOverduePayment(cur._id, o.id, found.payment);
+        if (result === "paid" || result === "already") return nothingDue({ alreadyPaid: true, message: "Overdue maintenance already received." });
+      } else if (found.confirming) {
+        return { status: 409, json: { success: false, retryable: true, message: "Your payment is being confirmed. Please check again in a few minutes before paying again." } };
+      } else if (o.status === "created" || o.status === "attempted") orderId = o.id;
+    }
+  }
+
+  const blocker = await overduePaymentBlocker(cur);
+  if (blocker) return blocker;
+
+  if (!orderId) {
+    const created = await providerCall(() =>
+      getRazorpay().orders.create({
+        amount: owed.amountPaise,
+        currency: "INR",
+        receipt: `so_${String(cur._id).slice(-8)}_${Date.now().toString().slice(-8)}`,
+        notes: { kind: "stockist_overdue_maintenance", stockistId: String(cur._id) },
+      }),
+    );
+    if (!created.ok) return unavailable;
+    orderId = created.value.id;
+    const saved = await Stockist.updateOne(
+      { _id: cur._id },
+      { $push: { overdueOrders: { $each: [{ orderId, amountPaise: owed.amountPaise, createdAt: new Date() }] } } },
+    );
+    if (!saved.matchedCount) return { status: 404, json: { success: false, message: "Stockist not found" } };
+    logEvent(cur._id, "Stockist", "payment_initiated", { orderId, amount: owed.amountPaise, kind: "overdue_maintenance", dueDate: owed.dueDate });
+  }
+  return {
+    status: 200,
+    json: {
+      success: true,
+      paymentRequired: true,
+      orderId,
+      amount: owed.amountPaise,
+      currency: "INR",
+      dueDate: owed.dueDate,
+      paidThrough: owed.paidThrough,
+      waivedPeriods: owed.waivedPeriods,
+      // Disclosed before paying: what auto-pay will charge, and from when.
+      recurringAmount: monthlyFeePaise(cur),
+      nextRecurringDate: owed.paidThrough,
+      keyId: process.env.RAZORPAY_KEY_ID,
+      name: cur.name,
+      email: cur.email,
+      phone: cur.phone,
+    },
+  };
 }
 
 // --------------------------------------------- subscription / invoice checks
@@ -541,7 +767,7 @@ async function finalizeReplacement(stockistId, newSubId, { by, via } = {}) {
 
   // The whole point: its first charge must be exactly when billing is due.
   const startMs = (Number(sub.start_at) || 0) * 1000;
-  const expectedMs = effectiveDueDate(maintenanceDueDate(s)).getTime();
+  const expectedMs = (isNewPolicy(s) ? autopayStartDate(s) : effectiveDueDate(s.maintenanceNextDueDate)).getTime();
   if (!startMs || startMs < getBillingStart().getTime() || Math.abs(startMs - expectedMs) > START_TOLERANCE_MS) {
     return fail("replacement_wrong_start", true);
   }
@@ -583,6 +809,7 @@ async function finalizeReplacement(stockistId, newSubId, { by, via } = {}) {
  *   authorized   - replacement already completed
  *   unavailable  - Razorpay unreachable (retry)
  *   blocked      - cannot proceed safely right now (retry / support)
+ *   refused      - { reason } no start date is possible now (see autopaySchedule)
  */
 async function replacementFlow(cur, planId, { by } = {}) {
   let rep = cur.maintenanceReplacement || {};
@@ -599,6 +826,12 @@ async function replacementFlow(cur, planId, { by } = {}) {
     if (!sub || sub.id !== rep.subscriptionId || DEAD_REPLACEMENT_STATES.has(sub.status)) {
       await markReplacementFailed(cur._id, rep.subscriptionId, sub ? `replacement_${sub.status}` : "replacement_not_found", by);
       cur = (await Stockist.findById(cur._id)) || cur; // then create a fresh replacement below
+      rep = cur.maintenanceReplacement || {};
+    } else if (sub.status === "created" && !startsOnSchedule(cur, sub)) {
+      const { refused } = autopaySchedule(cur);
+      if (refused) return { action: "refused", reason: refused };
+      await markReplacementFailed(cur._id, rep.subscriptionId, "replacement_wrong_start", by); // its date has passed
+      cur = (await Stockist.findById(cur._id)) || cur;
       rep = cur.maintenanceReplacement || {};
     } else if (sub.status === "created") {
       return { action: "checkout", sub, reused: true }; // same one: never a second pending replacement
@@ -621,7 +854,8 @@ async function replacementFlow(cur, planId, { by } = {}) {
   const tooEarly = subscriptionChargesBeforeStart(old) || newPolicyChargesEarly(cur, old);
   if (!REPLACEABLE_STATES.has(old.status) || !tooEarly) return { action: "not_needed" };
 
-  const startAt = startAtFor(cur);
+  const { startAt, refused } = autopaySchedule(cur);
+  if (refused) return { action: "refused", reason: refused };
   const body = {
     plan_id: planId,
     total_count: Number(process.env.STOCKIST_SUBSCRIPTION_TOTAL_COUNT || 120),
@@ -629,7 +863,7 @@ async function replacementFlow(cur, planId, { by } = {}) {
     ...(startAt ? { start_at: startAt } : {}),
     notes: { kind: "stockist_maintenance", stockistId: String(cur._id), replaces: old.id },
   };
-  const made = await providerCall(() => getRazorpay().subscriptions.create(body));
+  const made = await createSubscription(body);
   if (!made.ok) return { action: "unavailable" };
   const created = made.value;
 
@@ -671,7 +905,7 @@ async function startReplacement(stockistId, { by } = {}) {
   if (isNewPolicy(s) && (await checkNewPlan(planId)) !== "ok") return { action: "blocked", reason: "plan_not_usable" };
   const r = await withSubscriptionLock(stockistId, (cur) => replacementFlow(cur, planId, { by }));
   if (!r.locked) return { action: "blocked", reason: "in_progress", retryable: true };
-  return r.value;
+  return r.value.action === "refused" ? { action: "blocked", reason: r.value.reason } : r.value;
 }
 
 /** Completes any replacement stuck in "cancelling_old" (e.g. Razorpay was down). */
@@ -861,6 +1095,100 @@ exports.verifyRegistration = async (req, res) => {
   }
 };
 
+// GET /api/stockist-payment/overdue/status
+exports.getOverdueStatus = async (req, res) => {
+  try {
+    let s = await loadStockist(req, res);
+    if (!s) return;
+    if (paymentsEnabled()) s = (await settleCredit(s, getRazorpay)).stockist;
+    const { overdue, nextRecurringDate, maintenanceNextDueDate, maintenanceAutopay, inGrace, blocked } = billingSummary(s);
+    const withheld = new Set(s.withheldPaymentIds || []);
+    return res.json({
+      success: true,
+      data: {
+        overdue, nextRecurringDate, maintenanceNextDueDate, maintenanceAutopay, inGrace, blocked,
+        payments: settledOverdue(s).map((o) => ({
+          orderId: o.orderId,
+          paymentId: o.paymentId,
+          amount: o.amountPaise / 100,
+          paidAt: o.paidAt,
+          dueDate: o.dueBefore,
+          paidThrough: o.paidThrough,
+          waivedPeriods: o.waivedPeriods || [], // void unless status is "paid"
+          waivedAmount: (o.waivedPaise || 0) / 100,
+          status: withheld.has(o.paymentId) ? "refunded_or_disputed" : "paid",
+        })),
+      },
+    });
+  } catch (err) {
+    console.error("[stockist-payment] overdue status error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to load payment status" });
+  }
+};
+
+// POST /api/stockist-payment/overdue/order  (new policy only)
+exports.createOverdueOrder = async (req, res) => {
+  try {
+    const s = await loadStockist(req, res);
+    if (!s || refuseNewCharge(s, res)) return;
+    // Record any credit first: it may cover the month.
+    if (paymentsEnabled() && (await settleCredit(s, getRazorpay)).unavailable) return UNAVAILABLE(res);
+    const r = await withSubscriptionLock(s._id, prepareOverdueOrder);
+    if (!r.locked) {
+      return res.status(409).json({ success: false, retryable: true, message: "A payment is already being prepared. Please wait a moment and try again." });
+    }
+    return res.status(r.value.status).json(r.value.json);
+  } catch (err) {
+    console.error("[stockist-payment] overdue order error:", err.message);
+    return res.status(500).json({ success: false, message: "Failed to create payment order" });
+  }
+};
+
+// POST /api/stockist-payment/overdue/verify
+exports.verifyOverduePayment = async (req, res) => {
+  try {
+    const { razorpay_payment_id, razorpay_order_id, razorpay_signature } = req.body || {};
+    if (![razorpay_payment_id, razorpay_order_id, razorpay_signature].every((v) => v && typeof v === "string")) {
+      return res.status(400).json({ success: false, message: "Missing payment fields" });
+    }
+    const s = await loadStockist(req, res);
+    if (!s) return;
+    const fail = (status, reason, message, extra) => {
+      logEvent(s._id, "Stockist", "payment_failed", { reason, orderId: razorpay_order_id, paymentId: razorpay_payment_id, kind: "overdue_maintenance" });
+      return res.status(status).json({ success: false, message, ...extra });
+    };
+
+    // 1) Signature: the browser callback really came from Razorpay checkout.
+    const expected = hmac(process.env.RAZORPAY_KEY_SECRET, `${razorpay_order_id}|${razorpay_payment_id}`);
+    if (!safeEqualHex(expected, razorpay_signature)) return fail(400, "signature_mismatch", "Payment verification failed");
+
+    // 2) The order must be one we created for THIS stockist's overdue month.
+    const entry = overdueOrder(s, razorpay_order_id);
+    if (!entry) return fail(400, "order_mismatch", "Order does not match this account");
+
+    // 3) Ask Razorpay what actually happened to the payment.
+    const fetched = await providerCall(() => getRazorpay().payments.fetch(razorpay_payment_id));
+    if (!fetched.ok) return fetched.unavailable ? UNAVAILABLE(res) : res.status(400).json({ success: false, message: "Payment verification failed" });
+    const payment = fetched.value;
+    const check = payment && payment.id === razorpay_payment_id
+      ? checkRegistrationPayment(payment, new Set([razorpay_order_id]), entry.amountPaise)
+      : { code: "payment_id_mismatch", message: "Payment verification failed" };
+    if (!check.ok) return fail(check.retryable ? 409 : 400, check.code, check.message, { retryable: !!check.retryable });
+
+    // 4) One atomic settlement; losing the race to the webhook is still success.
+    const result = await applyOverduePayment(s._id, razorpay_order_id, payment);
+    if (result === "refused") return fail(409, "payment_withheld", "This payment was refunded or is under dispute. Please contact support.");
+    const data = billingSummary((await Stockist.findById(s._id)) || s);
+    if (result === "not_due") {
+      return res.json({ success: true, refunding: true, message: "Your maintenance was already paid, so this extra payment is being refunded.", data });
+    }
+    return res.json({ success: true, alreadyPaid: result === "already", message: "Overdue maintenance received.", data });
+  } catch (err) {
+    console.error("[stockist-payment] overdue verify error:", err.message);
+    return res.status(500).json({ success: false, message: "Payment verification error" });
+  }
+};
+
 // POST /api/stockist-payment/autopay/subscription
 // Creates (or reuses) the stockist's single Razorpay monthly subscription.
 exports.createAutopaySubscription = async (req, res) => {
@@ -948,6 +1276,7 @@ exports.createAutopaySubscription = async (req, res) => {
       const rf = await replacementFlow(cur, planId, { by: "stockist" });
       if (rf.action === "unavailable") return unavailable;
       if (rf.action === "blocked") return BLOCKED_RETRYABLE;
+      if (rf.action === "refused") return SCHEDULE_REFUSED[rf.reason];
       if (rf.action === "checkout") return checkoutReply(rf.sub, rf.reused);
       if (rf.action === "authorized") {
         return { status: 200, json: { success: true, alreadyAuthorized: true, message: "Auto-pay is already enabled." } };
@@ -986,8 +1315,8 @@ exports.createAutopaySubscription = async (req, res) => {
           await Stockist.updateOne({ _id: cur._id }, { $set: { maintenanceAutopay: "authorized" } });
           return { status: 200, json: { success: true, alreadyAuthorized: true, subscriptionId: r.sub.id, message: "Auto-pay is already enabled." } };
         }
-        if (r.action === "reuse") return checkoutReply(r.sub, true);
-        // r.action === "replace": fall through
+        if (r.action === "reuse" && startsOnSchedule(cur, r.sub)) return checkoutReply(r.sub, true);
+        // "replace", or never authorised and dated wrongly: fall through
       }
 
       const body = {
@@ -997,12 +1326,14 @@ exports.createAutopaySubscription = async (req, res) => {
         notes: { kind: "stockist_maintenance", stockistId: String(cur._id) },
       };
       // The first charge is on the due date, never earlier than the billing
-      // start (a stored date before it counts as the billing start). Only when
-      // that date has already passed is the first month charged immediately.
-      const startAtSeconds = startAtFor(cur);
-      if (startAtSeconds) body.start_at = startAtSeconds;
+      // start (a stored date before it counts as the billing start). Once that
+      // date has passed, a new-policy stockist pays the overdue month by itself
+      // first; only the previous policy charges it through the subscription.
+      const { startAt, refused } = autopaySchedule(cur);
+      if (refused) return SCHEDULE_REFUSED[refused];
+      if (startAt) body.start_at = startAt;
 
-      const made = await providerCall(() => getRazorpay().subscriptions.create(body));
+      const made = await createSubscription(body);
       if (!made.ok) return unavailable;
       const created = made.value;
 
@@ -1189,7 +1520,7 @@ async function attemptRefund(rec) {
       amount: rec.amount,
       speed: "normal",
       receipt: `stl_${rec.paymentId}`.slice(0, 40),
-      notes: { reason: "stale_subscription_charge", stockistId: String(rec.stockistId), subscriptionId: String(rec.subscriptionId || "") },
+      notes: { reason: rec.reason || "stale_subscription_charge", stockistId: String(rec.stockistId), subscriptionId: String(rec.subscriptionId || "") },
     }),
   );
   if (made.ok) {
@@ -1637,6 +1968,40 @@ async function handleRegistrationEvent(event) {
   return ACK;
 }
 
+// Settles a one-time overdue payment even if the checkout page was closed.
+async function handleOverdueEvent(event) {
+  const payment = event?.payload?.payment?.entity;
+  const orderEntity = event?.payload?.order?.entity;
+  const orderId = payment?.order_id || orderEntity?.id;
+  if (!orderId) return NOT_HANDLED;
+  const s = await Stockist.findOne({ "overdueOrders.orderId": String(orderId) });
+  const entry = s && overdueOrder(s, String(orderId));
+  if (!entry) return NOT_HANDLED;
+  if (event.event !== "payment.captured" && event.event !== "order.paid") return ACK;
+
+  // The body only says which payment to look at; everything is read from Razorpay.
+  let pay;
+  if (payment && payment.id) {
+    const fetched = await providerCall(() => getRazorpay().payments.fetch(payment.id));
+    if (!fetched.ok && fetched.unavailable) throw new Error("Razorpay lookup failed"); // 5xx => Razorpay retries
+    pay = fetched.ok ? fetched.value : null;
+    if (!pay || pay.id !== payment.id) return reject("Payment could not be verified with Razorpay.");
+  } else {
+    const found = await findCapturedPaymentForOrder(entry.orderId, entry.amountPaise);
+    if (!found.ok) throw new Error("Razorpay lookup failed");
+    pay = found.payment;
+    if (!pay) return reject("No valid captured payment found for this order.");
+  }
+  if (entry.paymentId === pay.id) return ACK; // replay, possibly after a refund
+  const check = checkRegistrationPayment(pay, new Set([entry.orderId]), entry.amountPaise);
+  if (!check.ok) {
+    logEvent(s._id, "Stockist", "payment_failed", { reason: check.code, orderId, paymentId: pay.id, kind: "overdue_maintenance", via: "webhook" });
+    return reject(check.message);
+  }
+  await applyOverduePayment(s._id, entry.orderId, pay);
+  return ACK;
+}
+
 // What Razorpay says about one of this stockist's subscriptions right now, or
 // null if it cannot vouch for it. A webhook is only a prompt to look.
 async function liveSubscription(stockist, subscriptionId) {
@@ -1748,7 +2113,8 @@ async function handleSubscriptionEvent(event) {
       const chargedAtMs = (Number(pay.created_at) || 0) * 1000 || Date.now();
       // For a new-policy stockist that includes the free and the credited months.
       const earliestMs = (firstPaymentDate(s) || getBillingStart()).getTime();
-      if (chargedAtMs < earliestMs) {
+      // Nor is a month that a one-time payment already covers collected twice.
+      if (chargedAtMs < earliestMs || coveredByOverduePayment(s, chargedAtMs)) {
         logEvent(s._id, "Stockist", "stockist_early_charge", { paymentId: pay.id, subscriptionId: sub.id, chargedAt: new Date(chargedAtMs) });
         await reconcileStaleCharge(s, sub, pay.id);
         return { handled: true, ok: true, early: true };
@@ -1811,7 +2177,10 @@ exports.subscriptionChargesBeforeStart = subscriptionChargesBeforeStart;
 exports.handleWebhookEvent = async (event) => {
   const type = event && event.event;
   if (!type) return NOT_HANDLED;
-  if (type.startsWith("payment.") || type.startsWith("order.")) return handleRegistrationEvent(event);
+  if (type.startsWith("payment.") || type.startsWith("order.")) {
+    const registration = await handleRegistrationEvent(event);
+    return registration.handled ? registration : handleOverdueEvent(event);
+  }
   if (type.startsWith("subscription.")) return handleSubscriptionEvent(event);
   if (type.startsWith("refund.")) return handleRefundEvent(event);
   return NOT_HANDLED;
