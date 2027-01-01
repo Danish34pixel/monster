@@ -1,5 +1,15 @@
 const { z } = require("zod");
 
+// Keep the short messages the apps already show. A message given on a rule
+// still wins over these.
+z.config({
+  customError: (issue) => {
+    if (issue.code === "invalid_type" && issue.input === undefined) return "Required";
+    if (issue.code === "invalid_format" && issue.format === "email") return "Invalid email";
+    return undefined;
+  },
+});
+
 const email = z.string().trim().email();
 const password = z
   .string()
@@ -103,8 +113,8 @@ const stockistReferenceSchema = z.union([
     }),
 ]);
 
-// Zod 3 validates every element even when the list is too long, so length is
-// rejected BEFORE the elements are looked at (GHSA-mrhx-c7xc-m3w5).
+// Length is rejected BEFORE the elements are looked at, so an oversized list
+// costs nothing to refuse.
 const MAX_LIST_ITEMS = 1000;
 const boundedArray = (item) =>
   z

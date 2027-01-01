@@ -284,7 +284,7 @@ router.post("/:id/accept", acceptLimiter, authenticate, async (req, res) => {
           acceptedAt: new Date(),
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!updated) {
       return res.status(409).json({
@@ -320,7 +320,7 @@ router.post("/:id/cancel", authenticate, async (req, res) => {
     const updated = await UrgentRequest.findOneAndUpdate(
       { _id: req.params.id, createdBy: uid(req.user), status: "pending" },
       { $set: { status: "cancelled" } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!updated) {
       return res.status(404).json({

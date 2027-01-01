@@ -19,7 +19,7 @@ async function finalizeIfReady(request) {
   const approved = await PurchaseCardRequest.findOneAndUpdate(
     { _id: request._id, status: "pending" },
     { $set: { status: "approved", approvedAt: new Date() } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!approved) return false; // another approval finalized it
 
@@ -51,7 +51,7 @@ async function recordApproval(requestId, stockistId) {
       "approvals.stockist": { $ne: id },
     },
     { $push: { approvals: { stockist: id, approvedAt: new Date() } } },
-    { new: true },
+    { returnDocument: "after" },
   );
 
   if (!updated) {

@@ -209,7 +209,7 @@ router.put("/:id", authenticate, isAdmin, async (req, res) => {
     req.params.id,
     { $set: update },
     {
-      new: true,
+      returnDocument: "after",
       runValidators: true,
     },
   );
@@ -226,7 +226,7 @@ const setStatus = (status) => async (req, res) => {
   const ad = await Ad.findByIdAndUpdate(
     req.params.id,
     { $set: update },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!ad)
     return res.status(404).json({ success: false, message: "Ad not found." });

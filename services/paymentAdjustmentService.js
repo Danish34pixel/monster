@@ -8,7 +8,7 @@
 // Amounts and refund state are always read from Razorpay, never from the
 // browser or the event body. The signed event only says which payment to check
 // and what state a dispute is in.
-const Razorpay = require("razorpay");
+const { createRazorpay } = require("../config/razorpay");
 const PaymentAdjustment = require("../models/PaymentAdjustment");
 const Payment = require("../models/Payment");
 const User = require("../models/User");
@@ -25,7 +25,7 @@ const RANK = { open: 0, closed: 1, won: 2, lost: 3 };
 
 let client;
 const razorpay = () =>
-  (client ||= new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET }));
+  (client ||= createRazorpay());
 
 const isAdjustmentEvent = (type) => HANDLED.test(String(type || ""));
 

@@ -81,7 +81,8 @@ test("required production settings are validated", () => {
   const good = {
     NODE_ENV: "production", MONGO_URI: "mongodb://127.0.0.1/x", JWT_SECRET: "a".repeat(40),
     JWT_REFRESH_SECRET: "b".repeat(40), FRONTEND_URL: "https://meditrap.example", BACKEND_URL: "https://api.meditrap.example",
-    RAZORPAY_WEBHOOK_SECRET: "s",
+    RAZORPAY_WEBHOOK_SECRET: "s", RAZORPAY_KEY_ID: "k", RAZORPAY_KEY_SECRET: "k", CLOUDINARY_CLOUD_NAME: "c", CLOUDINARY_API_KEY: "c",
+    CLOUDINARY_API_SECRET: "c", SMTP_USER: "m", SMTP_PASS: "m",
   };
   assert.deepEqual(checkEnvironment(good), { errors: [], deployProblems: [] });
   assert.equal(checkEnvironment({ ...good, MONGO_URI: "" }).errors.length, 1);
@@ -93,6 +94,14 @@ test("required production settings are validated", () => {
     [{ FRONTEND_URL: "http://meditrap.example" }, /https/],
     [{ RAZORPAY_WEBHOOK_SECRET: "" }, /WEBHOOK/],
     [{ DEBUG_API: "1" }, /DEBUG/],
+    [{ RAZORPAY_KEY_SECRET: "" }, /RAZORPAY_KEY_SECRET/],
+    [{ CLOUDINARY_API_SECRET: "" }, /CLOUDINARY/],
+    [{ CLOUDINARY_DISABLED: "1" }, /CLOUDINARY/],
+    [{ SMTP_PASS: "" }, /SMTP_PASS/],
+    [{ USE_ETHEREAL: "true" }, /USE_ETHEREAL/],
+    [{ ALLOW_LOCAL_ORIGINS: "1" }, /ALLOW_LOCAL_ORIGINS/],
+    [{ ENFORCE_HTTPS: "0" }, /ENFORCE_HTTPS/],
+    [{ JWT_REFRESH_SECRET: "a".repeat(40) }, /must be different/],
   ]) {
     assert.match(checkEnvironment({ ...good, ...change }).deployProblems.join("\n"), problem);
   }
@@ -104,7 +113,8 @@ test("preflight fails on a bad production environment", () => {
     PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
     NODE_ENV: "production", MONGO_URI: "mongodb://127.0.0.1:1/x", JWT_SECRET: "a".repeat(40),
     JWT_REFRESH_SECRET: "b".repeat(40), FRONTEND_URL: "https://meditrap.example", BACKEND_URL: "https://api.meditrap.example",
-    RAZORPAY_WEBHOOK_SECRET: "s",
+    RAZORPAY_WEBHOOK_SECRET: "s", RAZORPAY_KEY_ID: "k", RAZORPAY_KEY_SECRET: "k", CLOUDINARY_CLOUD_NAME: "c", CLOUDINARY_API_KEY: "c",
+    CLOUDINARY_API_SECRET: "c", SMTP_USER: "m", SMTP_PASS: "m",
   };
   const run = (env) => spawnSync(process.execPath, ["scripts/preflight.js"], { cwd: root, env }).status;
   assert.equal(run(base), 0);

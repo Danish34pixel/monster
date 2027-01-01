@@ -299,7 +299,7 @@ exports.updateCompany = async (req, res) => {
     }
 
     const company = await Company.findByIdAndUpdate(id, updatePayload, {
-      new: true,
+      returnDocument: "after",
     }).lean();
 
     // Handle Stockist linkage updates

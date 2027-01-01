@@ -46,7 +46,8 @@ test.before(async () => {
   app = await startApp({ NODE_ENV: "production" });
 });
 test.after(async () => {
-  app.close();
+  // A failed setup must still stop the database, or the run never ends.
+  app?.close();
   await h.stop();
 });
 

@@ -1,7 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const multer = require("multer");
-const rateLimit = require("express-rate-limit");
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 
 // Stockist images: JPEG, PNG or WebP up to 5 MB. The content must be what the
 // extension says. Nothing is kept on disk after the response.
@@ -69,7 +69,7 @@ const uploadLimiter = () =>
     standardHeaders: true,
     legacyHeaders: false,
     skip: (req) => req.user?.role === "admin",
-    keyGenerator: (req) => (req.user ? String(req.user._id) : rateLimit.ipKeyGenerator(req.ip)),
+    keyGenerator: (req) => (req.user ? String(req.user._id) : ipKeyGenerator(req.ip)),
     handler: (req, res) =>
       res.status(429).json({ success: false, message: "Too many uploads. Please try again later." }),
   });

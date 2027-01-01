@@ -342,7 +342,7 @@ async function handleMedicineCreate(req, res) {
 
     if (Object.keys(updateFields).length > 0) {
       medicine = await Medicine.findByIdAndUpdate(medicine._id, updateFields, {
-        new: true,
+        returnDocument: "after",
       });
     }
 
@@ -361,7 +361,7 @@ async function handleMedicineCreate(req, res) {
                 companyNames: medicine.companyName,
               },
             },
-            { new: true },
+            { returnDocument: "after" },
           );
           updatedStockistIds.add(String(sid));
         } catch (err) {
@@ -389,7 +389,7 @@ async function handleMedicineCreate(req, res) {
               companyNames: medicine.companyName,
             },
           },
-          { new: true },
+          { returnDocument: "after" },
         );
         updatedStockistIds.add(String(req.user._id));
       } catch (err) {

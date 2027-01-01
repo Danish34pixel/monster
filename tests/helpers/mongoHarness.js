@@ -45,6 +45,8 @@ async function start(mounts) {
 async function stop() {
   server?.closeAllConnections();
   server?.close();
+  // Audit events are written in the background; let them finish first.
+  await require("../../utils/eventLog").flushEvents();
   await mongoose.disconnect();
   await mongo?.stop();
 }

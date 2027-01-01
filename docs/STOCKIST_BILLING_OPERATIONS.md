@@ -4,8 +4,9 @@ Nothing here has been verified against live Razorpay; all behaviour is covered b
 
 ## Rules
 
-- Self-registered stockist: Rs 100 registration fee (before admin approval). Admin-created: Rs 0 fee.
-- Both pay Rs 100/month via Razorpay subscription, first due 1 month after registration. 7-day grace, then blocked.
+- New stockists, self-registered or created by an admin: no registration fee, 4 calendar months free, then Rs 50/month
+  (see "Pricing for new stockists"). 7-day grace after a missed due date, then blocked.
+- Previous policy, still valid for stockists already on it: Rs 100 registration fee and Rs 100/month.
 - Legacy stockists: free, never blocked.
 - Paused autopay does NOT waive maintenance: due date and grace keep running; blocked after grace if unpaid.
 - Pending subscriptions are preserved (never auto-cancelled/replaced). Only `halted`, `cancelled`, `completed`, `expired` are replaced (halted is cancelled and confirmed first).
@@ -14,12 +15,15 @@ Nothing here has been verified against live Razorpay; all behaviour is covered b
 
 ## Razorpay Dashboard -> Webhooks
 
-URL: `http://localhost:5002/api/payment/webhook`, secret = `RAZORPAY_WEBHOOK_SECRET` (same one the server already uses).
+URL: `https://meditrap.tech/api/payment/webhook`, secret = `RAZORPAY_WEBHOOK_SECRET` (same one the server already uses).
 Enable exactly these events:
 
 - payment.captured, order.paid
 - subscription.authenticated, subscription.activated, subscription.charged, subscription.pending,
   subscription.halted, subscription.paused, subscription.resumed, subscription.cancelled, subscription.completed
+- payment.failed
+- payment.dispute.created, payment.dispute.won, payment.dispute.lost, payment.dispute.closed,
+  payment.dispute.under_review, payment.dispute.action_required
 - refund.created, refund.processed, refund.failed (refund.speed_changed is acknowledged but changes nothing)
 
 Webhooks are retried by Razorpay on non-2xx; all handlers are idempotent.
@@ -51,8 +55,10 @@ Set `STOCKIST_BILLING_START` to no earlier than the day payments are switched on
 
 ## Deployment checklist (not done by me)
 
-1. Create the plan once: `node scripts/createStockistPlan.js`, set `RAZORPAY_STOCKIST_PLAN_ID`. Razorpay Subscriptions must be enabled on the account.
+1. Razorpay Subscriptions must be enabled on the account. Create a monthly Rs 50 plan in the dashboard and set
+   `RAZORPAY_STOCKIST_NEW_PLAN_ID`. Keep `RAZORPAY_STOCKIST_PLAN_ID` (Rs 100) for existing subscribers;
+   `node scripts/createStockistPlan.js` creates that older plan only.
 2. `NODE_ENV=production`; `FRONTEND_URLS=https://meditrap.in,https://www.meditrap.in`.
-3. Rotate the Razorpay keys/webhook secret that appear in `.env.example`.
+3. Change the exposed credentials: see `PRODUCTION_DEPLOYMENT_RUNBOOK.md`.
 4. Deploy, `pm2 restart monster-backend --update-env`; rebuild web and app.
 5. Install the cron line above.

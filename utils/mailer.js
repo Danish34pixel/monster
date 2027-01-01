@@ -247,7 +247,7 @@ async function verifyMailerOnStartup() {
       auth: { user, pass },
     });
     await transporter.verify();
-    console.log(`✅ Mailer startup check: SMTP connection to ${host}:${port} as ${user} verified successfully.`);
+    console.log(`✅ Mailer startup check: SMTP connection to ${host}:${port} verified successfully.`);
     return { ok: true };
   } catch (err) {
     logSmtpErrorDetails("❌ Mailer startup check: SMTP verification failed", err);

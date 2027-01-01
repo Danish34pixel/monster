@@ -8,68 +8,24 @@ const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
 const helmet = require("helmet");
-const rateLimit = require("express-rate-limit");
+const { rateLimit } = require("express-rate-limit");
 const mongoSanitize = require("express-mongo-sanitize");
 const hpp = require("hpp");
+const { randomUUID } = require("node:crypto");
 const { redact, describeError } = require("./utils/safeLog");
+const logger = require("./utils/logger");
+const { isReady } = require("./utils/lifecycle");
 
-// Import routes (case-robust): try multiple casings and fall back to a stub router
-
-const tryRequireRoute = (basePath) => {
-  const variants = [
-    basePath,
-    basePath.toLowerCase(),
-    basePath[0].toUpperCase() + basePath.slice(1),
-  ];
-  for (const v of variants) {
-    try {
-      // Attempt require relative to this file
-      return require(`./routes/${v}`);
-    } catch (err) {
-      if (
-        err.code !== "MODULE_NOT_FOUND" ||
-        !err.message.includes(`./routes/${v}`)
-      ) {
-        console.error(`Error loading route ./routes/${v}:`, err);
-      }
-      // continue trying other variants
-    }
-    try {
-      // Attempt alternate relative path (some shims use ../Backend/routes)
-      return require(`../routes/${v}`);
-    } catch (err) {
-      if (
-        err.code !== "MODULE_NOT_FOUND" ||
-        !err.message.includes(`../routes/${v}`)
-      ) {
-        console.error(`Error loading route ../routes/${v}:`, err);
-      }
-      // continue
-    }
-  }
-
-  // If none of the variants worked, return a harmless router that responds
-  // with a 501 so the server doesn't crash on startup in deployments where
-  // the file is missing or differently named.
-  const stub = express.Router();
-  stub.use((req, res) =>
-    res.status(501).json({
-      success: false,
-      message: "Route not implemented on this deployment.",
-    }),
-  );
-  return stub;
-};
-
-// Import route modules using the resilient helper
-const authRoutes = tryRequireRoute("auth");
-const purchaserRoutes = tryRequireRoute("Purchaser");
-const stockistRoutes = tryRequireRoute("stockist");
-const medicineRoutes = tryRequireRoute("medicine");
-const companyRoutes = tryRequireRoute("company");
-const staffRoutes = tryRequireRoute("staff");
-const userRoutes = tryRequireRoute("user");
-const migrationRoutes = tryRequireRoute("migration");
+// A route file that cannot be loaded stops the server from starting. Serving
+// "not implemented" instead would hide a broken deployment.
+const authRoutes = require("./routes/auth");
+const purchaserRoutes = require("./routes/purchaser");
+const stockistRoutes = require("./routes/stockist");
+const medicineRoutes = require("./routes/medicine");
+const companyRoutes = require("./routes/company");
+const staffRoutes = require("./routes/staff");
+const userRoutes = require("./routes/user");
+const migrationRoutes = require("./routes/migration");
 const purchasingCardRoutes = require("./routes/purchasingCard");
 const demandRoutes = require("./routes/demand");
 const urgentRequestRoutes = require("./routes/urgentRequest");
@@ -81,8 +37,30 @@ const { handleUploadError } = require("./middleware/upload");
 const { requireActiveAccount } = require("./middleware/auth");
 
 const app = express();
+app.disable("x-powered-by");
 app.set("trust proxy", 1);
 mongoose.set("strictQuery", true);
+
+// First, so that refused requests are logged too. The id is always made here:
+// a client-supplied one could be used to confuse or forge log entries.
+app.use((req, res, next) => {
+  const requestId = randomUUID();
+  const started = process.hrtime.bigint();
+  // redact(): /reset-password/:token carries a live token in the path.
+  const path = redact(req.path);
+  res.setHeader("X-Request-Id", requestId);
+  res.on("close", () =>
+    logger.info("http.request", {
+      requestId,
+      method: req.method,
+      path,
+      status: res.statusCode,
+      ms: Math.round(Number(process.hrtime.bigint() - started) / 1e6),
+      ...(res.writableFinished ? {} : { aborted: true }),
+    }),
+  );
+  logger.withRequestId(requestId, next);
+});
 
 // Everything except explicit development and test runs requires HTTPS.
 if (
@@ -131,17 +109,6 @@ app.use(["/api", "/reset-password"], (req, res, next) => {
 // CORS configuration & middleware
 // This must be placed BEFORE body parsers to ensure that even error responses
 // from the body parser (like 413 Entity Too Large) include CORS headers.
-const corsOptions = {
-  // Allow the production frontend by default (Vercel URL). The FRONTEND_URL
-  // environment variable can override this for other deployments.
-  origin: [
-    process.env.FRONTEND_URL || "http://localhost:5173",
-  ],
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-};
-
 // Robust origin echo middleware: read allowed origins from FRONTEND_URLS
 // (comma-separated) or FRONTEND_URL (single).
 const DEFAULT_FRONTEND = process.env.FRONTEND_URL || "http://localhost:5173";
@@ -155,6 +122,13 @@ const DEV_FRONTENDS = [
   "http://localhost:19000",
   "http://localhost:19006",
 ];
+// For running the website and app on this computer without development mode
+// (which also opens debug routes). Set only in a local .env, never on a server:
+// `npm run preflight` refuses it.
+const LOCAL_TEST_ORIGINS =
+  process.env.ALLOW_LOCAL_ORIGINS === "1"
+    ? ["http://localhost:5173", "http://localhost:8081"]
+    : [];
 const rawFrontends =
   process.env.FRONTEND_URLS || process.env.FRONTEND_URL || DEFAULT_FRONTEND;
 const allowedOrigins = new Set(
@@ -299,13 +273,6 @@ app.use(
   express.static(path.join(__dirname, "uploads")),
 );
 
-// Request logging middleware
-app.use((req, res, next) => {
-  // redact(): /reset-password/:token carries a live token in the path.
-  console.log(`${new Date().toISOString()} - ${req.method} ${redact(req.path)}`);
-  next();
-});
-
 // Server-rendered password-reset page (GET/POST /reset-password/:token) —
 // this is what the emailed reset link now points to directly, at the app
 // root (not under /api), so the link is exactly
@@ -343,7 +310,7 @@ app.use("/api/stockist-payment", require("./routes/stockistPayment"));
 app.use("/api/admin/medicine-import", require("./routes/medicineImport"));
 app.use("/api/admin", require("./routes/admin"));
 
-// Health check endpoint
+// Liveness: the process answers. Says nothing about the database.
 app.get("/health", (req, res) => {
   res.json({
     success: true,
@@ -353,8 +320,10 @@ app.get("/health", (req, res) => {
   });
 });
 
-app.get("/test-version", (req, res) => {
-  res.json({ version: "v4-verified-logic" });
+// Readiness: the database answers. 503 while it does not, or during shutdown.
+app.get("/ready", async (req, res) => {
+  const ready = await isReady();
+  res.status(ready ? 200 : 503).json({ success: ready, status: ready ? "ready" : "unavailable" });
 });
 
 // Development-only debug endpoints to inspect DB state quickly
@@ -413,7 +382,8 @@ app.use((error, req, res, next) => {
     });
   }
 
-  if (error && error.name === "MongoError" && error.code === 11000) {
+  // MongoServerError since driver 4 (formerly MongoError).
+  if (error && error.code === 11000) {
     return res.status(400).json({
       success: false,
       message: "Duplicate field value. This value already exists.",

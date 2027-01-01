@@ -5,6 +5,12 @@ const Stockist = require("../models/Stockist");
 const billing = require("../config/stockistBilling");
 const { logEvent } = require("../utils/eventLog");
 
+// The ledger on the stockist document is the record of the credit; this is the
+// audit trail. Only this service changes credit, so the actor is the system.
+// createdAt is the time; reference is the ledger key.
+const audit = (stockist, eventType, details) =>
+  logEvent(stockist._id, "Stockist", eventType, { actor: "system", stockistId: String(stockist._id), ...details });
+
 // Null when Razorpay confirms this stockist really paid the fee, else why not.
 function refusalReason(stockist, payment) {
   const orders = new Set([...(stockist.registrationOrderIds || []), stockist.registrationOrderId].filter(Boolean));
@@ -35,8 +41,10 @@ async function grant(stockist, razorpay) {
   };
   const reason = refusalReason(stockist, payment);
   if (reason) {
-    await Stockist.updateOne(unchanged, { $set: { maintenanceCredit: { paymentId, rejected: true, reason, entries: [] } } });
-    logEvent(stockist._id, "Stockist", "stockist_credit_refused", { paymentId, reason });
+    const refused = await Stockist.updateOne(unchanged, { $set: { maintenanceCredit: { paymentId, rejected: true, reason, entries: [] } } });
+    if (refused.modifiedCount) {
+      audit(stockist, "stockist_credit_refused", { paymentId, reference: paymentId, amountPaise: 0, reason });
+    }
     return { refused: reason };
   }
   const amount = billing.REGISTRATION_FEE_PAISE;
@@ -58,7 +66,14 @@ async function grant(stockist, razorpay) {
       },
     },
   );
-  if (done.modifiedCount) logEvent(stockist._id, "Stockist", "stockist_credit_granted", { paymentId, amountPaise: amount });
+  if (done.modifiedCount) {
+    audit(stockist, "stockist_credit_granted", {
+      paymentId,
+      reference: `grant:${paymentId}`,
+      amountPaise: amount,
+      reason: "verified_registration_fee",
+    });
+  }
   return { granted: Boolean(done.modifiedCount) };
 }
 
@@ -85,7 +100,15 @@ async function applyDueDebits(stockist, now) {
         $push: { "maintenanceCredit.entries": { $each: [{ key, type: "debit", amountPaise: fee, at: date }] } },
       },
     );
-    if (done.modifiedCount) logEvent(stockist._id, "Stockist", "stockist_credit_applied", { amountPaise: fee, period: date });
+    if (done.modifiedCount) {
+      audit(stockist, "stockist_credit_applied", {
+        paymentId: credit.paymentId,
+        reference: key,
+        amountPaise: fee,
+        period: date,
+        reason: "monthly_maintenance",
+      });
+    }
   }
 }
 

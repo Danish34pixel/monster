@@ -236,7 +236,7 @@ function installFakeDb() {
       if (matches(d, filter)) {
         const before = clone(d);
         applyUpdate(d, update);
-        return opts.new ? clone(d) : before;
+        return opts.returnDocument === "after" ? clone(d) : before;
       }
     }
     return null;
@@ -296,7 +296,7 @@ function installFakeDb() {
       if (matches(d, filter)) {
         const before = clone(d);
         applyUpdate(d, update);
-        return opts.new ? clone(d) : before;
+        return opts.returnDocument === "after" ? clone(d) : before;
       }
     }
     return null;

@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const Razorpay = require("razorpay");
+const { createRazorpay } = require("../config/razorpay");
 const Stockist = require("../models/Stockist");
 const adjustments = require("../services/paymentAdjustmentService");
 const StockistRefund = require("../models/StockistRefund");
@@ -32,10 +32,7 @@ const ACK = { handled: true, ok: true };
 let _razorpay;
 const getRazorpay = () => {
   if (!_razorpay) {
-    _razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-    });
+    _razorpay = createRazorpay();
   }
   return _razorpay;
 };
@@ -230,7 +227,7 @@ async function applyRegistrationPaid(stockistId, orderId, paymentId) {
         maintenanceNextDueDate: firstMaintenanceDue(now),
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (doc) {
     logEvent(stockistId, "Stockist", "stockist_registration_paid", { orderId, paymentId });
@@ -431,7 +428,7 @@ async function withSubscriptionLock(stockistId, fn) {
       ],
     },
     { $set: { maintenanceSubscriptionLockedAt: new Date(now) } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!cur) return { locked: false };
   try {
@@ -561,7 +558,7 @@ async function finalizeReplacement(stockistId, newSubId, { by, via } = {}) {
       $addToSet: { maintenanceSubscriptionIds: { $each: [oldId, newSubId] } },
       $push: pushLog(logEntry("replacement_swapped", oldId, newSubId, via || null, by)),
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!swapped) {
     // Lost a race (or state moved on). Whoever won did the work; report what is true now.
@@ -651,7 +648,7 @@ async function replacementFlow(cur, planId, { by } = {}) {
       $addToSet: { maintenanceSubscriptionIds: { $each: [created.id] } },
       $push: pushLog(logEntry("replacement_created", old.id, created.id, startAt ? `start_at=${startAt}` : "start_at=immediate", by)),
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!recorded) {
     await cancelAndConfirm(created.id).catch(() => null); // our own brand-new, unauthorised subscription
@@ -903,7 +900,7 @@ exports.createAutopaySubscription = async (req, res) => {
         ],
       },
       { $set: { maintenanceSubscriptionLockedAt: new Date(now) } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!cur) {
       return res.status(409).json({
@@ -1165,7 +1162,7 @@ async function attemptRefund(rec) {
   const claimed = await StockistRefund.findOneAndUpdate(
     { _id: rec._id, status: "pending", requestedAt: null },
     { $set: { requestedAt: new Date(), attempts: (rec.attempts || 0) + 1 } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) return { skipped: true };
 
@@ -1257,7 +1254,7 @@ async function reconcileStaleCharge(stockist, staleSub, paymentId) {
       rec = await StockistRefund.findOneAndUpdate(
         { paymentId, status: "not_eligible" },
         { $set: { ...doc, reason: null, requestedAt: null } },
-        { new: true },
+        { returnDocument: "after" },
       );
     }
   }
@@ -1291,7 +1288,7 @@ async function handleRefundEvent(event) {
     const done = await StockistRefund.findOneAndUpdate(
       { _id: rec._id, status: { $ne: "processed" } },
       { $set: { status: "processed", razorpayRefundId: refund.id, razorpayRefundStatus: live.status, lastError: null } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (done) logEvent(rec.stockistId, "Stockist", "stockist_refund_processed", { paymentId: rec.paymentId, refundId: refund.id });
   } else if (status === "failed") {
@@ -1305,7 +1302,7 @@ async function handleRefundEvent(event) {
           lastError: "Razorpay reported this refund as failed. Common causes: insufficient settlement balance or a bank rejection. See the Razorpay dashboard, then retry manually.",
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (done) logEvent(rec.stockistId, "Stockist", "stockist_refund_failed", { paymentId: rec.paymentId, refundId: refund.id });
   } else if (type === "refund.created") {
@@ -1354,7 +1351,7 @@ exports.sweepRefunds = async ({ now = new Date(), limit = 50 } = {}) => {
         const reopened = await StockistRefund.findOneAndUpdate(
           { _id: rec._id, status: "pending", requestedAt: { $lt: retryCut }, razorpayRefundId: null },
           { $set: { requestedAt: null } },
-          { new: true },
+          { returnDocument: "after" },
         );
         if (!reopened) { out.skipped++; continue; } // someone else got it
         const r = await attemptRefund(reopened); // lists Razorpay refunds before creating
@@ -1569,7 +1566,7 @@ exports.adminRetryRefund = async (req, res) => {
         $or: [{ status: "failed" }, { status: "pending", requestedAt: { $lt: cutoff } }],
       },
       { $set: { status: "pending", requestedAt: null } },
-      { new: true },
+      { returnDocument: "after" },
     );
     if (!reopened) return res.status(409).json({ success: false, status: rec.status, message: "A refund request is already in progress." });
 
@@ -1784,7 +1781,7 @@ async function handleSubscriptionEvent(event) {
           $max: { maintenanceNextDueDate: paidThrough },
           $set: { maintenanceAutopay: "authorized", lastMaintenancePaymentId: pay.id, lastMaintenancePaidAt: now },
         },
-        { new: true },
+        { returnDocument: "after" },
       );
       if (doc) logEvent(s._id, "Stockist", "stockist_maintenance_charged", { paymentId: pay.id, invoiceId: verified.invoice.id, paidThrough });
       await adjustments.syncAccess(pay.id); // a dispute may have arrived first

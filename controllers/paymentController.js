@@ -1,5 +1,5 @@
 const crypto = require("crypto");
-const Razorpay = require("razorpay");
+const { createRazorpay } = require("../config/razorpay");
 const User = require("../models/User");
 const Purchaser = require("../models/Purchaser");
 const Payment = require("../models/Payment");
@@ -7,14 +7,17 @@ const WebhookEvent = require("../models/WebhookEvent");
 const adjustments = require("../services/paymentAdjustmentService");
 const { getPlan, isValidPlanKey } = require("../config/subscriptionPlans");
 const { logEvent } = require("../utils/eventLog");
+const logger = require("../utils/logger");
+
+// A claim older than this belongs to a process that died.
+const GRANT_STALE_MS = 2 * 60 * 1000;
+// How long a second caller waits for the first to finish.
+const GRANT_WAIT_MS = 3000;
 
 let _razorpay;
 const getRazorpay = () => {
   if (!_razorpay) {
-    _razorpay = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-    });
+    _razorpay = createRazorpay();
   }
   return _razorpay;
 };
@@ -93,6 +96,10 @@ async function adoptLegacyOrder(account, orderId) {
 async function grantSubscription(account, { planKey, orderId, paymentId }) {
   let { doc } = account;
   for (let attempt = 1; ; attempt++) {
+    // Already applied, although the answer to that write was lost.
+    if (doc.razorpayPaymentId === paymentId) {
+      return { doc, dates: { start: doc.subscriptionStartDate, end: doc.subscriptionEndDate } };
+    }
     const seen = {
       subscriptionEndDate: doc.subscriptionEndDate || null,
       accountStatus: doc.accountStatus || null,
@@ -113,6 +120,92 @@ async function grantSubscription(account, { planKey, orderId, paymentId }) {
   }
 }
 
+const inProgress = {
+  ok: false,
+  status: 409,
+  code: "in_progress",
+  retryable: true,
+  message: "Payment is being confirmed. Please check again in a moment.",
+};
+const needsReview = {
+  ok: false,
+  status: 409,
+  code: "needs_review",
+  message: "Payment received. Please contact support to complete your activation.",
+};
+
+// Gives the account what a claimed payment bought.
+async function completeGrant({ claimed, account, orderId, paymentId }) {
+  const acct = account || (await resolveAccount(claimed.userId, toRole(claimed.userModel)));
+  let result;
+  try {
+    if (!acct) throw new Error("account missing");
+    if (!getPlan(claimed.planKey)) throw new Error("plan missing");
+    result = await grantSubscription(acct, { planKey: claimed.planKey, orderId, paymentId });
+  } catch (err) {
+    logger.alert("payment.grant_failed", { orderId, paymentId, reason: safeMsg(err) });
+    // Release the claim so a retry (or the webhook) can finish the job.
+    await Payment.updateOne({ _id: claimed._id }, { $set: { activated: false, grantState: null } }).catch(() => {});
+    throw err;
+  }
+  // The access is granted from here on: a failure below must not release the
+  // claim. It stays "granting" and the next call only repeats these steps.
+  const { doc, dates } = result;
+  await Payment.updateOne(
+    { _id: claimed._id },
+    { $set: { subscriptionStartDate: dates.start, subscriptionEndDate: dates.end, grantState: "done" } },
+  );
+  await adjustments.syncAccess(paymentId);
+  return { ok: true, rec: claimed, doc, model: acct.model };
+}
+
+// Finishes a grant whose process died between the claim and the end.
+async function recoverGrant({ rec, orderId, paymentId }) {
+  const claimed = await Payment.findOneAndUpdate(
+    { _id: rec._id, grantState: "granting", grantClaimedAt: rec.grantClaimedAt },
+    { $set: { grantClaimedAt: new Date() } },
+    { returnDocument: "after" },
+  );
+  if (!claimed) return inProgress;
+  const account = await resolveAccount(claimed.userId, toRole(claimed.userModel));
+  if (account && account.doc.razorpayPaymentId !== paymentId) {
+    // The account remembers its latest payment only. If another one was settled
+    // since, whether this one was applied cannot be told: never grant twice.
+    const other = await Payment.findOne({
+      userId: claimed.userId,
+      _id: { $ne: claimed._id },
+      activated: true,
+      updatedAt: { $gte: claimed.verifiedAt },
+    });
+    if (other) {
+      await Payment.updateOne({ _id: claimed._id }, { $set: { grantState: "review" } });
+      logger.alert("payment.grant_needs_review", { orderId, paymentId, userId: String(claimed.userId) });
+      return needsReview;
+    }
+  }
+  logger.warn("payment.grant_recovered", { orderId, paymentId, userId: String(claimed.userId) });
+  return completeGrant({ claimed, account, orderId, paymentId });
+}
+
+// The order was already claimed, here or by another caller. Success is only
+// reported once the access really exists.
+async function resolveClaimed({ rec, orderId, paymentId, account }) {
+  const deadline = Date.now() + GRANT_WAIT_MS;
+  while (rec && rec.activated && rec.grantState === "granting") {
+    if (Date.now() - new Date(rec.grantClaimedAt).getTime() > GRANT_STALE_MS) {
+      return recoverGrant({ rec, orderId, paymentId });
+    }
+    if (Date.now() > deadline) return inProgress;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    rec = await Payment.findOne({ razorpayOrderId: orderId });
+  }
+  if (!rec || !rec.activated) return inProgress; // released; the caller retries
+  if (rec.grantState === "review") return needsReview;
+  await adjustments.syncAccess(paymentId);
+  const fresh = account && (await resolveAccount(rec.userId, toRole(rec.userModel)));
+  return { ok: true, duplicate: true, rec, doc: fresh ? fresh.doc : account && account.doc };
+}
+
 /**
  * The single place a subscription is granted (verify endpoint and webhook both
  * call it). Never trusts the browser: the payment is fetched from Razorpay and
@@ -130,10 +223,7 @@ async function settlePayment({ orderId, paymentId, account, via }) {
   if (account && (String(rec.userId) !== String(account.doc._id) || rec.userModel !== account.model)) {
     return { ok: false, status: 400, code: "user_mismatch", message: "Order does not belong to this account" };
   }
-  if (rec.activated) {
-    await adjustments.syncAccess(paymentId);
-    return { ok: true, duplicate: true, rec, doc: account && account.doc };
-  }
+  if (rec.activated) return resolveClaimed({ rec, orderId, paymentId, account });
 
   let prov;
   try {
@@ -197,6 +287,8 @@ async function settlePayment({ orderId, paymentId, account, via }) {
       {
         $set: {
           activated: true,
+          grantState: "granting",
+          grantClaimedAt: now,
           status: "captured",
           razorpayPaymentId: paymentId,
           method: prov.method,
@@ -205,7 +297,7 @@ async function settlePayment({ orderId, paymentId, account, via }) {
           verifiedVia: via,
         },
       },
-      { new: true },
+      { returnDocument: "after" },
     );
   } catch (err) {
     if (err && err.code === 11000) {
@@ -213,28 +305,11 @@ async function settlePayment({ orderId, paymentId, account, via }) {
     }
     throw err;
   }
-  if (!claimed) return { ok: true, duplicate: true, rec, doc: account && account.doc };
-
-  let granted;
-  try {
-    const acct = account || (await resolveAccount(rec.userId, toRole(rec.userModel)));
-    if (!acct) throw new Error("account missing");
-    if (!getPlan(rec.planKey)) throw new Error("plan missing");
-    const { doc, dates } = await grantSubscription(acct, { planKey: rec.planKey, orderId, paymentId });
-    await Payment.updateOne(
-      { _id: rec._id },
-      { $set: { subscriptionStartDate: dates.start, subscriptionEndDate: dates.end } },
-    );
-    granted = { ok: true, rec: claimed, doc, model: acct.model };
-  } catch (err) {
-    // Release the claim so a retry (or the webhook) can finish the job.
-    await Payment.updateOne({ _id: rec._id }, { $set: { activated: false } }).catch(() => {});
-    throw err;
+  if (!claimed) {
+    rec = await Payment.findOne({ razorpayOrderId: orderId });
+    return resolveClaimed({ rec, orderId, paymentId, account });
   }
-  // A dispute may have arrived before the grant. Outside the block above: the
-  // grant stands, and a retry only repeats this step.
-  await adjustments.syncAccess(paymentId);
-  return granted;
+  return completeGrant({ claimed, account, orderId, paymentId });
 }
 
 // POST /api/payment/create-order
@@ -427,6 +502,7 @@ async function processWebhook(req, res) {
       .digest("hex");
 
     if (!safeEqualHex(expected, signature)) {
+      logger.warn("security.webhook_signature_invalid", { ip: req.ip });
       return res.status(400).json({ success: false, message: "Webhook signature invalid" });
     }
 
@@ -536,7 +612,8 @@ async function processWebhook(req, res) {
       }
       return res.json({ success: true });
     }
-    if (r.code === "provider_unavailable") return res.status(500).json({ success: false }); // Razorpay retries
+    if (r.code === "needs_review") return res.json({ success: true }); // alerted; retrying cannot help
+    if (r.code === "provider_unavailable" || r.code === "in_progress") return res.status(500).json({ success: false }); // Razorpay retries
     if (r.retryable) return res.json({ success: true }); // authorized: captured event follows
     console.warn("[webhook] rejected:", r.code, orderId);
     return res.status(422).json({ success: false, message: "Event rejected" });

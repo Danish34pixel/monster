@@ -99,7 +99,7 @@ async function rotateSession(account, role, decoded, rawToken) {
         expiresAt: tokens.expiresAt,
       },
     },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (rotated) return publicTokens(tokens);
 

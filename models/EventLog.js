@@ -33,6 +33,12 @@ const eventLogSchema = new mongoose.Schema(
         "stockist_replacement_completed",
         "stockist_replacement_failed",
         "stockist_early_charge",
+        // Previously paid registration fee, used as maintenance credit.
+        "stockist_credit_granted",
+        "stockist_credit_applied",
+        "stockist_credit_refused",
+        // What was paid, kept when a stockist account is deleted.
+        "stockist_billing_closed",
         "payment_access_withheld",
         "payment_access_restored",
       ],

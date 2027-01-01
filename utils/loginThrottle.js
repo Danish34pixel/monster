@@ -51,7 +51,7 @@ async function reserveLoginAttempt(key) {
   const claimed = await LoginThrottle.findOneAndUpdate(
     { _id: key, lockUntil: null, failures: { $lt: MAX_FAILURES } },
     { $inc: { failures: 1 }, $set: { expiresAt: new Date(+now + IDLE_MS) } },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!claimed) {
     await startLock(key);

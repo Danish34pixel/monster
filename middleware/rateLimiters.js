@@ -1,10 +1,18 @@
-const rateLimit = require("express-rate-limit");
+const { rateLimit } = require("express-rate-limit");
+const logger = require("../utils/logger");
+const { redact } = require("../utils/safeLog");
 
-const jsonRateLimitHandler = (message) => (req, res) =>
-  res.status(429).json({
+const jsonRateLimitHandler = (message) => (req, res) => {
+  logger.warn("security.rate_limited", {
+    path: redact(req.baseUrl + req.path),
+    ip: req.ip,
+    userId: req.user && String(req.user._id || req.user.id),
+  });
+  return res.status(429).json({
     success: false,
     message,
   });
+};
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,

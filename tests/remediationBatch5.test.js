@@ -205,7 +205,8 @@ test("email link addresses: explicit setting, then the public entry of the origi
 test("preflight reports missing or local email link addresses", () => {
   const good = {
     NODE_ENV: "production", MONGO_URI: "mongodb://127.0.0.1:1/x", JWT_SECRET: "a".repeat(40),
-    JWT_REFRESH_SECRET: "b".repeat(40), RAZORPAY_WEBHOOK_SECRET: "s",
+    JWT_REFRESH_SECRET: "b".repeat(40), RAZORPAY_WEBHOOK_SECRET: "s", RAZORPAY_KEY_ID: "k", RAZORPAY_KEY_SECRET: "k", CLOUDINARY_CLOUD_NAME: "c", CLOUDINARY_API_KEY: "c",
+    CLOUDINARY_API_SECRET: "c", SMTP_USER: "m", SMTP_PASS: "m",
     FRONTEND_URLS: "https://app.example", BACKEND_URL: "https://api.example",
   };
   assert.deepEqual(checkEnvironment(good).deployProblems, []);

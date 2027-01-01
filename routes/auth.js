@@ -7,6 +7,7 @@ const Stockist = require("../models/Stockist");
 const Staff = require("../models/Staff");
 const { logEvent } = require("../utils/eventLog");
 const { describeError } = require("../utils/safeLog");
+const logger = require("../utils/logger");
 const { getBillingState } = require("../config/stockistBilling");
 const { issueStockistPaymentToken } = require("../utils/stockistPaymentToken");
 
@@ -385,7 +386,7 @@ router.post(
 
 router.get("/staff-status/:id", async (req, res) => {
   try {
-    if (!/^[a-fd]{24}$/i.test(req.params.id)) {
+    if (!/^[a-f\d]{24}$/i.test(req.params.id)) {
       return res.status(400).json({ success: false, message: "Invalid id" });
     }
     const staff = await Staff.findById(req.params.id)
@@ -416,13 +417,18 @@ router.post(
       // Per-account lockout, checked and counted before anything is looked up.
       const bucket = role === "medicalOwner" ? "user" : role;
       const throttleKey = loginKey(bucket, normalizedEmail);
+      // Never the email or the password: accountRef only groups attempts.
+      const loginFailed = (reason) =>
+        logger.warn("security.login_failed", { reason, role, ip: req.ip, accountRef: throttleKey.slice(0, 12) });
       if (!(await reserveLoginAttempt(throttleKey))) {
+        loginFailed("locked");
         return res.status(429).json(LOCKED_RESPONSE);
       }
 
       const account = await resolveAccountByRole(normalizedEmail, role);
       const isMatch = await passwordMatches(password, account?.user.password);
       if (!account || !isMatch) {
+        loginFailed("invalid_credentials");
         return res
           .status(401)
           .json({ success: false, message: "Invalid credentials" });
@@ -749,7 +755,7 @@ router.put(
         req.user._id,
         updateData,
         {
-          new: true,
+          returnDocument: "after",
           runValidators: true,
         },
       ).select("-password -resetPasswordToken -resetPasswordExpires");

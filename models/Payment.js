@@ -25,6 +25,11 @@ const paymentSchema = new mongoose.Schema(
     verifiedVia: { type: String, enum: ["verify", "webhook"] },
     // Set exactly once, atomically, when the subscription is granted.
     activated: { type: Boolean, default: false },
+    // "granting" from the claim until the account has its access, then "done".
+    // A claim left at "granting" by a crash is finished by the next webhook or
+    // verify call; "review" needs a person. Older records do not have it.
+    grantState: { type: String, enum: ["granting", "done", "review", null] },
+    grantClaimedAt: { type: Date },
     subscriptionStartDate: { type: Date },
     subscriptionEndDate: { type: Date },
     failureReason: { type: String },

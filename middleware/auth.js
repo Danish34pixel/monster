@@ -7,6 +7,17 @@ const { checkTrialStatus } = require("../utils/trialStatus");
 const { getBillingState } = require("../config/stockistBilling");
 const { isAccessRevoked } = require("../utils/accountStatus");
 const { isSessionActive, tokenVersionMatches } = require("../services/sessionService");
+const logger = require("../utils/logger");
+const { redact } = require("../utils/safeLog");
+
+const denied = (req, reason) =>
+  logger.warn("security.auth_denied", {
+    reason,
+    method: req.method,
+    path: redact((req.baseUrl || "") + req.path),
+    ip: req.ip,
+    userId: req.user && String(req.user._id),
+  });
 
 async function resolveUserFromToken(decoded) {
   const { userId, role } = decoded;
@@ -71,7 +82,7 @@ const authenticate = async (req, res, next) => {
   try {
     const authHeader = req.headers.authorization;
     if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      console.warn(`[auth] 401 NO TOKEN — ${req.method} ${req.path}`);
+      denied(req, "NO TOKEN");
       return res.status(401).json({
         success: false,
         message: "Access denied. No token provided.",
@@ -83,12 +94,13 @@ const authenticate = async (req, res, next) => {
     try {
       session = await resolveSession(token);
     } catch (verifyErr) {
-      console.warn(`[auth] 401 VERIFY FAIL — ${req.method} ${req.path} — ${verifyErr.name}`);
+      denied(req, `VERIFY FAIL ${verifyErr.name}`);
       throw verifyErr;
     }
 
     // 401 makes both clients clear the dead session.
     if (session.failure) {
+      denied(req, "SESSION ENDED");
       return res.status(401).json({ success: false, message: session.failure });
     }
     const { user, decoded } = session;
@@ -148,6 +160,7 @@ const optionalAuthenticate = async (req, res, next) => {
 
 const isAdmin = (req, res, next) => {
   if (!req.user || req.user.role !== "admin") {
+    denied(req, "ADMIN ONLY");
     return res.status(403).json({
       success: false,
       message: "Access denied. Admin privileges required.",

@@ -5,7 +5,7 @@ const cloudinary = require("cloudinary").v2;
 const crypto = require("crypto");
 
 const envPath = path.resolve(__dirname, "..", ".env");
-if (fs.existsSync(envPath)) {
+if (process.env.NO_ENV_FILE !== "1" && fs.existsSync(envPath)) {
   dotenv.config({ path: envPath });
 }
 
@@ -54,7 +54,9 @@ const uploadToCloudinary = async (file, folder = "medtek") => {
   }
 
   const fileExt = path.extname(file.path).toLowerCase();
-  const publicId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}${fileExt}`;
+  // The address is the only thing protecting a document, so it must not be
+  // guessable.
+  const publicId = `${Date.now()}-${crypto.randomBytes(16).toString("hex")}${fileExt}`;
 
   try {
     const result = await cloudinary.uploader.upload(file.path, {

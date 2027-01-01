@@ -31,7 +31,7 @@ function issueStockistPaymentToken(stockist) {
 }
 
 function verifyStockistPaymentToken(token) {
-  const decoded = jwt.verify(token, JWT_SECRET);
+  const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ["HS256"] });
   if (decoded.purpose !== PURPOSE) throw new jwt.JsonWebTokenError("wrong token purpose");
   return decoded;
 }

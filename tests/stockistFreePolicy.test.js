@@ -378,3 +378,29 @@ test("register free, admin approves, stockist signs in and is not asked to pay",
   assert.equal(saved.maintenanceNextDueDate.getTime(), billing.maintenanceDate(saved.registrationPaidAt).getTime());
   assert.equal(rz.created.length, 0);
 });
+
+test("credit changes leave an audit trail: who, whom, how much, why and which payment", async () => {
+  const { flushEvents } = require("../utils/eventLog");
+  const EventLog = require("../models/EventLog");
+  const paid = at("2026-10-15T10:00:00");
+  const good = await payer(paid);
+  const bad = await payer(paid, {}, { amount_refunded: 10000 });
+  const [goodId, badId] = [good.registrationPaymentId, bad.registrationPaymentId];
+  const later = at("2027-02-15T00:00:00"); // the first credited month
+  for (const s of [good, bad]) await settleCredit(await Stockist.findById(s._id), razorpay, later);
+  await settleCredit(await Stockist.findById(good._id), razorpay, later);
+  await flushEvents();
+
+  const trail = async (s) =>
+    (await EventLog.find({ userId: s._id }).sort({ createdAt: 1, _id: 1 }).lean()).map(({ eventType, metadata, createdAt }) => {
+      assert.ok(createdAt);
+      assert.equal(metadata.actor, "system");
+      assert.equal(metadata.stockistId, String(s._id));
+      return [eventType, metadata.amountPaise, metadata.reason, metadata.reference, metadata.paymentId];
+    });
+  assert.deepEqual(await trail(good), [
+    ["stockist_credit_granted", 10000, "verified_registration_fee", `grant:${goodId}`, goodId],
+    ["stockist_credit_applied", 5000, "monthly_maintenance", "debit:0", goodId],
+  ]);
+  assert.deepEqual(await trail(bad), [["stockist_credit_refused", 0, "payment_refunded", badId, badId]]);
+});

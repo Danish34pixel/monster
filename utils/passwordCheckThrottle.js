@@ -34,7 +34,7 @@ async function reserveAttempt(id) {
       passwordCheckFailures: { $not: { $gte: maxAttempts() } },
     },
     { $inc: { passwordCheckFailures: 1 } },
-    { new: true, projection: { passwordCheckFailures: 1 } },
+    { returnDocument: "after", projection: { passwordCheckFailures: 1 } },
   );
 
   if (!claimed) {

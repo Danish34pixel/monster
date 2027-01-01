@@ -13,6 +13,10 @@ const adminAuditSchema = new mongoose.Schema(
       ref: "User",
       required: false,
     },
+    targetStockist: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Stockist",
+    },
     action: {
       type: String,
       enum: ["approve", "decline", "suspend", "reactivate"],

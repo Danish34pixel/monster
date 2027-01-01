@@ -404,7 +404,7 @@ router.post("/:id/send", authenticate, async (req, res) => {
     const updated = await SupplierDemand.findOneAndUpdate(
       { originalDemandId: req.params.id, stockistId, status: "pending" },
       { $set: { status: "sent", sentAt: new Date() } },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updated) {
@@ -457,7 +457,7 @@ router.patch("/:id", authenticate, async (req, res) => {
     const updated = await SupplierDemand.findOneAndUpdate(
       { _id: req.params.id, stockistId: uid(req.user), status: "sent" },
       { $set: { status, [timestampField]: new Date() } },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updated) {
@@ -504,7 +504,7 @@ router.post("/:id/dispatch", authenticate, async (req, res) => {
     const updated = await SupplierDemand.findOneAndUpdate(
       { _id: req.params.id, stockistId: uid(req.user), status: "accepted" },
       { $set: { status: "dispatched", dispatchedAt: new Date() } },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!updated) {

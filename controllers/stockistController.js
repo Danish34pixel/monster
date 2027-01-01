@@ -4,6 +4,7 @@ const Stockist = require("../models/Stockist");
 const { bumpTokenVersion } = require("../services/sessionService");
 const { reserveAttempt, clearAttempts } = require("../utils/passwordCheckThrottle");
 const { describeError } = require("../utils/safeLog");
+const { recordAdminAction } = require("../utils/adminAudit");
 const Medicine = require("../models/Medicine");
 const User = require("../models/User");
 const { uploadToCloudinary } = require("../config/cloudinary");
@@ -152,7 +153,6 @@ exports.getStockists = async (req, res) => {
       totalStockists,
       count: data.length,
       data,
-      debugVersion: "v1.0.3-linkage-fix",
     });
   } catch (err) {
     console.error("list stockists error:", describeError(err));
@@ -542,6 +542,7 @@ exports.approveStockist = async (req, res) => {
     stockist.approvedAt = new Date();
     stockist.approvedBy = String(req.user._id);
     await stockist.save();
+    await recordAdminAction(req, "approve", { targetStockist: stockist._id });
 
     return res.json({
       success: true,
@@ -577,6 +578,7 @@ exports.declineStockist = async (req, res) => {
     bumpTokenVersion(stockist);
     stockist.declinedAt = new Date();
     await stockist.save();
+    await recordAdminAction(req, "decline", { targetStockist: stockist._id });
 
     return res.json({
       success: true,

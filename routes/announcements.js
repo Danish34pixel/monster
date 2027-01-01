@@ -287,7 +287,7 @@ router.put("/:id", authenticate, isAdmin, async (req, res) => {
     const announcement = await Announcement.findByIdAndUpdate(
       req.params.id,
       { $set: update },
-      { new: true, runValidators: true },
+      { returnDocument: "after", runValidators: true },
     );
     if (!announcement)
       return res
@@ -317,7 +317,7 @@ const setStatus = (status) => async (req, res) => {
   const announcement = await Announcement.findByIdAndUpdate(
     req.params.id,
     { $set: update },
-    { new: true },
+    { returnDocument: "after" },
   );
   if (!announcement)
     return res

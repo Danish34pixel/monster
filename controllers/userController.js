@@ -1,6 +1,6 @@
 ﻿const User = require("../models/User");
 const { bumpTokenVersion } = require("../services/sessionService");
-const AdminAudit = require("../models/AdminAudit");
+const { recordAdminAction } = require("../utils/adminAudit");
 
 const SAFE_USER_FIELDS =
   "medicalName ownerName email role approved declined isVerified hasPurchasingCard purchasingCardRequested approvedAt createdAt updatedAt";
@@ -79,14 +79,7 @@ exports.approve = async (req, res) => {
     u.approvedAt = new Date();
     await u.save();
 
-    await AdminAudit.create({
-      actor: req.user && req.user._id,
-      actorEmail: req.user && req.user.email,
-      targetUser: u._id,
-      action: "approve",
-      ip: req.ip,
-      userAgent: req.get("User-Agent") || null,
-    });
+    await recordAdminAction(req, "approve", { targetUser: u._id });
 
     return res.json({ success: true, data: { approvedAt: u.approvedAt } });
   } catch (err) {
@@ -109,14 +102,7 @@ exports.decline = async (req, res) => {
     u.isVerified = false;
     await u.save();
 
-    await AdminAudit.create({
-      actor: req.user && req.user._id,
-      actorEmail: req.user && req.user.email,
-      targetUser: u._id,
-      action: "decline",
-      ip: req.ip,
-      userAgent: req.get("User-Agent") || null,
-    });
+    await recordAdminAction(req, "decline", { targetUser: u._id });
 
     return res.json({ success: true, data: {} });
   } catch (err) {

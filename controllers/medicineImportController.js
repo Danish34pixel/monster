@@ -258,7 +258,7 @@ async function claim(jobId, allowedStatuses) {
       ],
     },
     { $set: { status: "running", startedAt: new Date(), lastHeartbeat: new Date() }, $inc: { attempts: 1 } },
-    { new: true },
+    { returnDocument: "after" },
   ).lean();
 }
 

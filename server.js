@@ -28,8 +28,11 @@ if (existingCandidates.length > 1) {
   );
 }
 
-let loaded = false;
-for (const p of envCandidates) {
+// NO_ENV_FILE=1: use only the variables already set. Needed by anything that
+// starts this server against a test database, because the files below replace
+// existing values.
+let loaded = process.env.NO_ENV_FILE === "1";
+for (const p of loaded ? [] : envCandidates) {
   if (fs.existsSync(p)) {
     // override: true is deliberate — by default dotenv will NOT overwrite a
     // process.env var that's already set. Process managers (PM2 chief among
@@ -76,6 +79,10 @@ console.log("Loaded FRONTEND_URL:", process.env.FRONTEND_URL);
 
 const mongoose = require("mongoose");
 const { describeError } = require("./utils/safeLog");
+const logger = require("./utils/logger");
+const { flushEvents } = require("./utils/eventLog");
+const { applyIndexPolicy, reportMissingIndexes } = require("./utils/databaseIndexes");
+const { watchDatabase, createShutdown } = require("./utils/lifecycle");
 const { checkEnvironment } = require("./config/environment");
 
 // Say what is wrong with the configuration before anything else starts.
@@ -85,6 +92,9 @@ if (environment.errors.length) {
   for (const problem of environment.errors) console.error("Configuration:", problem);
   process.exit(1);
 }
+
+// Before any model is used.
+const autoIndex = applyIndexPolicy();
 
 // Loaded after the environment: routes read it at load time.
 const app = require("./app");
@@ -114,12 +124,11 @@ const connectDB = async () => {
       }`,
     );
 
-    const conn = await mongoose.connect(mongoUri, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
-    });
+    watchDatabase();
+    // Requests fail within seconds, not after 30, while the database is away.
+    await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10000 });
 
-    console.log(`✅ MongoDB Connected: ${conn.connection.host}`);
+    console.log("✅ MongoDB connected");
   } catch (error) {
     console.error("❌ MongoDB connection error:", describeError(error));
     process.exit(1);
@@ -130,37 +139,50 @@ const connectDB = async () => {
 const PORT = process.env.PORT || 5000;
 const HOST = process.env.HOST || "0.0.0.0";
 
+let server = null;
+const shutdown = createShutdown({
+  getServer: () => server,
+  flush: flushEvents,
+  closeDatabase: () => mongoose.disconnect(),
+});
+
 const startServer = async () => {
   try {
     await connectDB();
+    if (!autoIndex) await reportMissingIndexes();
 
-    // Verify the Gmail SMTP connection up front so a misconfigured/expired
-    // App Password is caught in startup logs, not on the first user's
-    // forgot-password request. Never fatal — email is not required for the
-    // rest of the app to run.
-    const { verifyMailerOnStartup } = require("./utils/mailer");
-    await verifyMailerOnStartup();
-
-    app.listen(PORT, HOST, () => {
-      console.log(`Server running on ${HOST}:${PORT}`);
-      console.log(`Environment: ${process.env.NODE_ENV}`);
-      console.log(`Health check: http://localhost:${PORT}/health`);
+    server = app.listen(PORT, HOST, (error) => {
+      // Express 5 reports a failed listen (port in use) here.
+      if (error) {
+        logger.alert("server.listen_failed", { error });
+        process.exit(1);
+      }
+      logger.info("server.started", { host: HOST, port: Number(PORT), environment: process.env.NODE_ENV });
     });
+
+    // Checked up front so that a bad mail password shows in the startup logs,
+    // not on the first forgotten password. Never fatal, and not waited for: a
+    // slow mail server must not keep the API down.
+    const { verifyMailerOnStartup } = require("./utils/mailer");
+    verifyMailerOnStartup().catch((error) => logger.warn("mailer.check_failed", { error }));
   } catch (error) {
-    console.error("❌ Failed to start server:", error);
+    console.error("❌ Failed to start server:", describeError(error));
     process.exit(1);
   }
 };
-// Handle unhandled promise rejections
-process.on("unhandledRejection", (err) => {
-  console.error("Unhandled Promise Rejection:", describeError(err));
-  process.exit(1);
-});
 
-// Handle uncaught exceptions
-process.on("uncaughtException", (err) => {
-  console.error("Uncaught Exception:", describeError(err));
-  process.exit(1);
+// PM2 stops and restarts a process with SIGINT; systemd and Docker use SIGTERM.
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => shutdown(signal));
+
+// After either of these the process state is unknown: finish running requests
+// and exit with an error, so that the process manager starts a clean one.
+process.on("unhandledRejection", (error) => {
+  logger.alert("process.unhandled_rejection", { error });
+  shutdown("unhandled_rejection", 1);
+});
+process.on("uncaughtException", (error) => {
+  logger.alert("process.uncaught_exception", { error });
+  shutdown("uncaught_exception", 1);
 });
 
 startServer();

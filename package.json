@@ -3,12 +3,16 @@
   "version": "1.0.0",
   "description": "Backend for MedTrap medical store application",
   "main": "server.js",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "start": "node server.js",
     "test": "node --require ./tests/helpers/isolate.js --test \"tests/**/*.test.js\"",
     "dev": "nodemon server.js",
     "worker": "node workers/emailWorker.js",
     "preflight": "node scripts/preflight.js",
+    "db:indexes": "node scripts/databaseIndexes.js",
     "security:test": "powershell -ExecutionPolicy Bypass -File scripts/prod_readiness_e2e.ps1"
   },
   "devDependencies": {
@@ -37,15 +41,14 @@
     "jimp": "^1.7.0",
     "jsonwebtoken": "^9.0.2",
     "jsqr": "^1.4.0",
-    "mongodb": "^6.22.0",
-    "mongoose": "^8.24.15",
+    "mongodb": "^7.10.1",
+    "mongoose": "^9.14.2",
     "multer": "^2.5.0",
     "nodemailer": "^11.4.1",
     "razorpay": "^2.9.8",
     "tesseract.js": "^6.0.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
-    "xss-clean": "^0.1.4",
-    "zod": "^3.24.1"
+    "zod": "^4.6.7"
   },
   "overrides": {
     "mongodb": "$mongodb"

@@ -1,8 +1,13 @@
-// Run before a deploy, with the production environment loaded.
+// Run before a deploy, with the production environment loaded:
+//   node --env-file=.env scripts/preflight.js
 const { checkEnvironment } = require("../config/environment");
 
 const { errors, deployProblems } = checkEnvironment();
 const problems = [...errors, ...deployProblems];
+
+// Required by mongoose and the MongoDB driver.
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (major < 20 || (major === 20 && minor < 19)) problems.push(`Node.js 20.19 or later is required; this is ${process.versions.node}`);
 
 if (process.env.NODE_ENV !== "production") problems.push("NODE_ENV must be 'production' for a deploy");
 

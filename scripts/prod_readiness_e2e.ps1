@@ -4,6 +4,10 @@ $env:JWT_REFRESH_SECRET = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 $env:MONGO_URI = 'mongodb://127.0.0.1:27017/monster_security_test'
 $env:NODE_ENV = 'development'
 $env:PORT = '5055'
+# server.js otherwise loads .env, which replaces the values above: this script
+# would then create its test accounts in the real database.
+$env:NO_ENV_FILE = '1'
+if ((Get-Content -Raw 'server.js') -notmatch 'NO_ENV_FILE') { throw 'server.js would load .env; refusing to run' }
 $env:CLOUDINARY_CLOUD_NAME = ''
 $env:CLOUDINARY_API_KEY = ''
 $env:CLOUDINARY_API_SECRET = ''
@@ -37,9 +41,29 @@ try {
     -F "contactNo=9999999999" `
     -F "drugLicenseNo=$testLicenseNo" `
     -F "password=SecurePass123!" `
-    -F "drugLicenseImage=@$pngPath"
+    -F "drugLicenseImage=https://example.test/licence.png"
   $signupResp = $signupJson | ConvertFrom-Json
   if (-not $signupResp.success) { throw 'Signup failed' }
+
+  # A new owner has to pay first, so login must not succeed yet.
+  $unpaidRefused = $false
+  try {
+    Invoke-RestMethod -Uri 'http://localhost:5055/api/auth/login' -Method Post -ContentType 'application/json' -Body (@{email=$testEmail;password='SecurePass123!';role='medicalOwner'} | ConvertTo-Json) | Out-Null
+  } catch {
+    if ($_.Exception.Response.StatusCode.value__ -eq 403) { $unpaidRefused = $true }
+  }
+  if (-not $unpaidRefused) { throw 'An account that has not paid could sign in normally' }
+
+  # Stands in for a payment, in the local test database only.
+  $activateScript = @"
+const mongoose = require('mongoose');
+const User = require('./models/User');
+mongoose.connect(process.env.MONGO_URI).then(async () => {
+  await User.updateOne({ email: '$testEmail' }, { accountStatus: 'active', subscriptionEndDate: new Date(Date.now() + 864e5) });
+  await mongoose.disconnect();
+});
+"@
+  node -e $activateScript
 
   $loginResp = Invoke-RestMethod -Uri 'http://localhost:5055/api/auth/login' -Method Post -ContentType 'application/json' -Body (@{email=$testEmail;password='SecurePass123!';role='medicalOwner'} | ConvertTo-Json)
   if (-not $loginResp.success -or -not $loginResp.accessToken -or -not $loginResp.refreshToken) { throw 'Login failed' }
@@ -77,7 +101,8 @@ try {
 
   $unauthRejected = $false
   try {
-    Invoke-RestMethod -Uri 'http://localhost:5055/api/company' -Method Get | Out-Null
+    # The company list itself is public: the website shows it before sign-in.
+    Invoke-RestMethod -Uri 'http://localhost:5055/api/company/mine' -Method Get | Out-Null
   } catch {
     if ($_.Exception.Response.StatusCode.value__ -eq 401) { $unauthRejected = $true }
   }
